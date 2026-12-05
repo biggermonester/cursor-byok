@@ -27,29 +27,40 @@
 1. 本地 bootstrap 中缺失的 gate 会被 Statsig 判为 `false`，不会回退到
    Cursor 的编译默认值。因此，本地 Agent 需要的能力必须显式出现在
    `feature_gates` 中。
-2. 当前只显式注入了 9 个 gate。最关键的缺口是两个本地限流 kill switch：
+2. 当前只显式注入了 9 个 gate。两个本地限流 kill switch
    `local_agent_rate_limit_handling_kill_switch` 和
-   `local_agent_gateway_rate_limiter_kill_switch`。它们当前都是缺失状态，
-   等于 `false`，Cursor 自带的本地 gateway rate limiter 仍然会生效。
-3. 一批 Cursor 编译默认为 `true`、且直接影响本地 Agent 的 gate 也缺失，
-   包括 `agent_context_injection`、`long_running_jobs`、
-   `agent_skills_batch_update`、`cursor_rules_batch_update`、
-   `dedupe_mcp_servers` 和 Windows 上的 `sandbox_force_disable_win32`。
+   `local_agent_gateway_rate_limiter_kill_switch` 仍然缺失，等于 `false`，
+   Cursor 自带的本地 gateway rate limiter 仍然会生效。它们属于功能缺口，
+   但不是“服务端已实现但前端未开”的问题。
+3. 一批 Cursor 编译默认为 `true`、且直接影响本地 Agent 的 gate 也缺失。
+   其中只有 `agent_context_injection` 和 `long_running_jobs` 是“cursor-byok
+   服务端已经实现了对应能力，但前端 gate 没开，导致服务端代码基本不可达”
+   的真正 mismatch；`dedupe_mcp_servers` 是服务端会做重复 MCP 校验，客户端
+   gate 关闭会触发校验失败；其余 gate（限流、批处理、请求压缩、Bidi 传输、
+   Windows sandbox）都是纯客户端行为，不直接对应某个服务端功能。
 4. Agent Host、Cloud Agent、Glass、Agent Store、Marketplace 相关 gate
    不应打开。它们会把请求、会话状态或 UI 引导到本地服务没有实现的官方后端。
 5. `local_agent_event_subscriptions`、`local_agent_transcript_search_in_glass`
    和 `agent_conversation_search_tool` 在桌面本地模式下不生效或只在 Glass 中
    生效，不应为了“补默认值”而打开。
+6. 不要把 P0/P1 全部理解成“后端已实现但前端没开”。P0/P1 是按“建议注入
+   顺序”排的；真正需要先补 gate 才能解锁服务端代码的，是
+   `agent_context_injection` 和 `long_running_jobs`。`long_running_jobs`
+   还受 `BackgroundShellAction` 未实现的影响，所以放在 P1 验证。
 
 ### 建议注入集合（TL;DR）
 
-- **P0，建议直接加入**：`local_agent_rate_limit_handling_kill_switch`、
-  `local_agent_gateway_rate_limiter_kill_switch`、
-  `local_agent_request_size_compaction`、`agent_context_injection`、
-  `agent_skills_batch_update`、`cursor_rules_batch_update`、
-  `dedupe_mcp_servers`
-- **P1，验证后加入**：`long_running_jobs`、`bidi_append_fix`、
-  `sandbox_force_disable_win32`
+- **P0，建议直接加入**：
+  - 后端对应：`agent_context_injection`
+  - 服务端校验：`dedupe_mcp_servers`
+  - 纯客户端限流：`local_agent_rate_limit_handling_kill_switch`、
+    `local_agent_gateway_rate_limiter_kill_switch`
+  - 客户端压缩：`local_agent_request_size_compaction`
+  - 客户端 IPC 优化：`agent_skills_batch_update`、`cursor_rules_batch_update`
+- **P1，验证后加入**：
+  - 后端对应但不完整：`long_running_jobs`
+  - 客户端传输行为：`bidi_append_fix`
+  - 纯客户端 Windows sandbox：`sandbox_force_disable_win32`
 - **P2，按需加入**：`mcp_settings_overhaul`、`enable_local_3p_plugin_imports`、
   `enable_cc_plugin_import`、`user_message_timestamps`、
   `composer_reuse_editor_input`、`composer_sandbox_settings_visible`、
@@ -97,25 +108,25 @@ Cursor 的 `ExperimentService` 有两套读取方式：
 
 ## 3. 建议新增的 gate
 
-### 3.1 P0：建议立即加入 bootstrap
+### 3.1 P0：建议优先加入（后端解锁 + 客户端默认值补齐）
 
-| Gate | Cursor 默认 | 当前 | 建议 | 影响的本地 Cursor 功能 | 证据 |
-| --- | --- | --- | --- | --- | --- |
-| `local_agent_rate_limit_handling_kill_switch` | `false` | 缺失 | `true` | 关闭 Cursor 本地 Agent 的 rate-limit handling。BYOK 的额度由 provider 决定，Cursor 不应在本地再套一层限流或限流提示。 | `runLocalAgentInExtensionHost` 把它写入 `runOptions.disableLocalRateLimitHandling`；`LocalAgentClient.run` 用它决定是否禁用 gateway rate limit。 |
-| `local_agent_gateway_rate_limiter_kill_switch` | `false` | 缺失 | `true` | 关闭按 `baseUrl` 建立的本地 gateway rate limiter。只关前一个开关时，这个 limiter 仍会生效。 | `LocalAgentClient` 的 `C7e` 只有在 `disableGatewayRateLimit` 为真时才不创建 limiter。 |
-| `local_agent_request_size_compaction` | `true` | 缺失 | `true` | 保持本地请求体积压缩开启。当前缺失时表达式 `gate === false` 也为 `false`，实际已经开启；显式写入 `true` 是为了避免以后误写 `false` 时静默关闭压缩。 | `runOptions.disableLocalRequestSizeCompaction: checkFeatureGateIfEvaluated("local_agent_request_size_compaction") === false`。 |
-| `agent_context_injection` | `true` | 缺失 | `true` | 允许把排队中的用户消息作为 steer 注入正在运行的本地 Agent，而不是等当前 turn 完全结束。也用于运行中 composer 的上下文注入。 | 工作台 `isSteeringAvailable`、`tryInjectContextIntoRunningComposer`；本地服务在 `server/src/cursor/conversation/runtime.rs:419` 已能把 `UserMessageAction` 投递给活动 Run。 |
-| `agent_skills_batch_update` | `true` | 缺失 | `true` | Skills 变化时走 `updateAgentSkillsInBatches` 批量更新，减少扩展宿主与工作台之间的 IPC 次数；失败时仍有单条更新兜底。 | `cursor-agent-exec` 的 `eF = "agent_skills_batch_update"` 分支。 |
-| `cursor_rules_batch_update` | `true` | 缺失 | `true` | Cursor Rules 变化时走 `updateCursorRulesInBatches`，减少大量规则文件下的 IPC 次数。 | `cursor-agent-exec` 的 `fle = "cursor_rules_batch_update"` 分支。 |
-| `dedupe_mcp_servers` | `true` | 缺失 | `true` | 合并隐藏的重复 MCP server runtime，避免同一 server 在工具、prompt、resource 快照里出现多份。 | 工作台 `dedupe_mcp_servers_hidden_duplicate` 清理流程。 |
+| Gate | Cursor 默认 | 当前 | 建议 | 类型 | 影响的本地 Cursor 功能 | 证据 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `local_agent_rate_limit_handling_kill_switch` | `false` | 缺失 | `true` | 纯客户端 | 关闭 Cursor 本地 Agent 的 rate-limit handling。BYOK 的额度由 provider 决定，Cursor 不应在本地再套一层限流或限流提示。 | `runLocalAgentInExtensionHost` 把它写入 `runOptions.disableLocalRateLimitHandling`；`LocalAgentClient.run` 用它决定是否禁用 gateway rate limit。 |
+| `local_agent_gateway_rate_limiter_kill_switch` | `false` | 缺失 | `true` | 纯客户端 | 关闭按 `baseUrl` 建立的本地 gateway rate limiter。只关前一个开关时，这个 limiter 仍会生效。 | `LocalAgentClient` 的 `C7e` 只有在 `disableGatewayRateLimit` 为真时才不创建 limiter；客户端还支持 `CURSOR_LOCAL_AGENT_GATEWAY_RATE_LIMIT=off` 的 env 绕过。 |
+| `local_agent_request_size_compaction` | `true` | 缺失 | `true`（或按压缩归属改为 `false`） | 客户端压缩；服务端另有压缩 | 控制客户端按请求体字符数触发的 background summarization，不是服务端 `run/compaction.rs` 的上下文压缩。当前缺失时 `checkFeatureGateIfEvaluated` 返回 `undefined`，`undefined === false` 为 `false`，所以客户端压缩已经开启。若希望上下文压缩只由服务端负责，应设为 `false` 并实测 16MB 请求体上限。 | `runOptions.disableLocalRequestSizeCompaction: checkFeatureGateIfEvaluated("local_agent_request_size_compaction") === false`；服务端压缩见 `server/src/run/compaction.rs` 和 `server/src/run/engine.rs:208`。 |
+| `agent_context_injection` | `true` | 缺失 | `true` | **后端对应** | 允许把排队中的用户消息作为 steer 注入正在运行的本地 Agent，而不是等当前 turn 完全结束。也用于运行中 composer 的上下文注入。 | 工作台 `isSteeringAvailable`、`tryInjectContextIntoRunningComposer`；服务端 `server/src/cursor/conversation/runtime.rs:473` 处理 `InjectContextAction`，`server/src/cursor/conversation/output.rs:869` 有 `forward_injection`，`:930` 有 `pending_injections`，`server/src/cursor/compile/break_messages.rs:22` 处理 `RuntimeAction::Inject`。 |
+| `agent_skills_batch_update` | `true` | 缺失 | `true` | 纯客户端 IPC 优化 | Skills 变化时走 `updateAgentSkillsInBatches` 批量更新，减少扩展宿主与工作台之间的 IPC 次数；失败时仍有单条更新兜底。服务端没有对应 gate 代码，缺 gate 只影响更新方式。 | `cursor-agent-exec` 的 `eF = "agent_skills_batch_update"` 分支。 |
+| `cursor_rules_batch_update` | `true` | 缺失 | `true` | 纯客户端 IPC 优化 | Cursor Rules 变化时走 `updateCursorRulesInBatches`，减少大量规则文件下的 IPC 次数。服务端没有对应 gate 代码。 | `cursor-agent-exec` 的 `fle = "cursor_rules_batch_update"` 分支。 |
+| `dedupe_mcp_servers` | `true` | 缺失 | `true` | 服务端校验 | 合并隐藏的重复 MCP server runtime，避免同一 server 在工具、prompt、resource 快照里出现多份。服务端不会自动去重；重复路由会直接报错。 | 工作台 `dedupe_mcp_servers_hidden_duplicate` 清理流程；服务端 `server/src/cursor/compile/context/mod.rs:438` 报 `duplicate MCP tool route`，`:562` 报 `duplicate MCP tool name after normalization`。 |
 
-### 3.2 P1：验证本地服务行为后开启
+### 3.2 P1：验证后开启（后端不完整 / 传输 / 平台）
 
-| Gate | Cursor 默认 | 当前 | 建议 | 影响的本地 Cursor 功能 | 证据与风险 |
-| --- | --- | --- | --- | --- | --- |
-| `long_running_jobs` | `true` | 缺失 | 验证后 `true` | 后台 shell / 后台 subagent 的“进行中”状态、完成后唤醒父 Agent、刷新后恢复后台工作。没有它时后台任务会被当成已经结束。 | `Klh` 要求 `long_running_jobs` 且 `composer.isNAL === true`；本地 composer 默认 `isNAL: true`。本地服务已处理 `BackgroundTaskCompletionAction`，但 `BackgroundShellAction` 在 `runtime.rs` 仍是 TODO，需先用后台 shell/subagent 实测。 |
-| `bidi_append_fix` | `true` | 缺失 | 验证后 `true` | `BidiTransport` 对 `BidiAppend` 致命错误的处理。开启后 append 失败会走新的 fatal/abort 路径，而不是旧行为。 | `cursor-always-local` / `cursor-agent-host` 的 `ws = "bidi_append_fix"`。本地服务已经支持二进制和十六进制 `BidiAppend`，但开启前应验证长流和断线场景。 |
-| `sandbox_force_disable_win32` | `true` | 缺失 | `true` | 在 Windows 上强制关闭 Cursor 的 sandbox，并隐藏 sandbox 设置。若本机没有可用的 sandbox helper，开启它可以避免 Agent 走不可用的 sandbox 路径。 | 工作台 `composer_sandbox_settings_visible` 与 `sandbox_force_disable_win32` 的组合判断只在 `Xo.Windows` 分支读取该 gate，因此可以全局设为 `true`，非 Windows 平台不受影响。`cursor-agent-exec` 找不到 sandbox helper 时会降级。 |
+| Gate | Cursor 默认 | 当前 | 建议 | 类型 | 影响的本地 Cursor 功能 | 证据与风险 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `long_running_jobs` | `true` | 缺失 | 验证后 `true` | **后端对应（不完整）** | 后台 shell / 后台 subagent 的“进行中”状态、完成后唤醒父 Agent、刷新后恢复后台工作。没有它时后台任务会被当成已经结束。这是 P0/P1 中第二个真正的后端/前端 mismatch。 | `Klh` 要求 `long_running_jobs` 且 `composer.isNAL === true`；本地 composer 默认 `isNAL: true`。服务端 `server/src/cursor/compile/run.rs:540` 处理 `BackgroundTaskCompletionAction`，`server/src/cursor/compile/insert_messages.rs:30` 把完成投影成系统通知，`server/src/api/cursor/bidi.rs:67` 识别后台完成。但 `BackgroundShellAction` 在 `server/src/cursor/conversation/runtime.rs` 仍是 TODO，需先用后台 shell/subagent 实测。 |
+| `bidi_append_fix` | `true` | 缺失 | 验证后 `true` | 客户端传输行为 | `BidiTransport` 对 `BidiAppend` 致命错误的处理。开启后 append 失败会走新的 fatal/abort 路径，而不是旧行为。服务端的 `BidiAppend` 支持始终存在，不受这个 gate 控制。 | `cursor-always-local` / `cursor-agent-host` 的 `ws = "bidi_append_fix"`。本地服务已经支持二进制和十六进制 `BidiAppend`，但开启前应验证长流和断线场景。 |
+| `sandbox_force_disable_win32` | `true` | 缺失 | `true` | 纯客户端 | 在 Windows 上强制关闭 Cursor 的 sandbox，并隐藏 sandbox 设置。若本机没有可用的 sandbox helper，开启它可以避免 Agent 走不可用的 sandbox 路径。服务端没有桌面 sandbox 实现。 | 工作台 `composer_sandbox_settings_visible` 与 `sandbox_force_disable_win32` 的组合判断只在 `Xo.Windows` 分支读取该 gate，因此可以全局设为 `true`，非 Windows 平台不受影响。`cursor-agent-exec` 找不到 sandbox helper 时会降级。 |
 
 ### 3.3 P2：只在确认使用对应 UI/插件能力时开启
 
@@ -128,6 +139,28 @@ Cursor 的 `ExperimentService` 有两套读取方式：
 | `composer_reuse_editor_input` | `true` | 缺失 | 可选 `true` | Composer 复用编辑器输入。纯 UI。 |
 | `composer_sandbox_settings_visible` | `true` | 缺失 | 可选 `true` | 显示 sandbox 设置；Windows 上若同时开启 `sandbox_force_disable_win32` 会被隐藏。 |
 | `local_agent_event_subscriptions` | `true` | 缺失 | 仅 Glass 可选 | Glass 的本地订阅 mailbox。桌面本地 Agent 不读取。 |
+
+### 3.4 与 cursor-byok 服务端的对应关系
+
+P0/P1 是按“建议注入顺序”排的，不等于“服务端已经实现、只差前端 gate”。
+逐个对照如下：
+
+| Gate | 服务端对应实现 | 缺 gate 时的实际后果 | 结论 |
+| --- | --- | --- | --- |
+| `agent_context_injection` | `server/src/cursor/conversation/runtime.rs:473` 的 `InjectContextAction`；`output.rs:869` 的 `forward_injection`；`output.rs:930` 的 `pending_injections`；`break_messages.rs:22` 的 `RuntimeAction::Inject` | 客户端不把排队消息提升为 steer；通常退化为当前 turn 结束后再发新 turn。服务端的注入、排队、抢占状态机闲置，`InjectContextAction` 路径基本不可达。`runtime.rs:419` 的 `UserMessageAction` 是 gate 关闭时的主要退化路径（新 turn；活动 Run 可接收时也会投递）。 | **真正的后端/前端 mismatch** |
+| `long_running_jobs` | `server/src/cursor/compile/run.rs:540` 的 `BackgroundTaskCompletionAction`；`insert_messages.rs:30` 的后台完成投影；`api/cursor/bidi.rs:67` 的后台完成识别 | 客户端不调度、不恢复、不派发后台 shell/subagent 完成；工作台 `Dlh` 返回空 `Zpl()`，`jwh` 把状态标记为 `done`，`_maybeDispatchBackgroundCompletions` 提前返回。服务端后台完成投影闲置。`BackgroundShellAction` 仍未实现，所以即使开 gate 也可能暴露新的未实现路径。 | **真正的后端/前端 mismatch，但不完整** |
+| `dedupe_mcp_servers` | 没有自动去重；`compile/context/mod.rs:438` 和 `:562` 对重复 MCP 路由/工具名直接报错 | 重复 MCP server 可能触发 `duplicate MCP tool route` 或 `duplicate MCP tool name after normalization`，服务端不会合并。 | 服务端校验，不是后端功能不可达 |
+| `local_agent_rate_limit_handling_kill_switch` / `local_agent_gateway_rate_limiter_kill_switch` | 没有直接对应实现；服务端 `run/model_cycle.rs:402` 只是把 429 当成可重试错误，`run/model_retry.rs` 做通用重试 | 客户端本地 limiter 仍然生效；服务端 429 重试不能替代客户端 limiter。客户端代码另有 `CURSOR_LOCAL_AGENT_GATEWAY_RATE_LIMIT=off` 的 env 绕过，只覆盖 gateway limiter。 | 纯客户端限流 |
+| `local_agent_request_size_compaction` | 服务端有独立的 `run/compaction.rs` + `run/engine.rs:208` 自动压缩；这个 gate 控制的是客户端按请求体字符数触发的 background summarization | 当前缺失时 `undefined === false` 为 `false`，客户端压缩**已经开启**。服务端压缩不受这个 gate 控制，两层可能同时工作。 | 不是后端不可达，是压缩归属问题 |
+| `agent_skills_batch_update` / `cursor_rules_batch_update` | 没有对应 gate 实现；扩展只是选择批量或单条推送 Skills/Rules | 回退到单条更新；功能不受影响，只是 IPC 次数和更新延迟增加。 | 纯客户端 IPC 优化 |
+| `bidi_append_fix` | 服务端始终支持二进制/十六进制 `BidiAppend`；gate 控制客户端 append 失败时走 fatal/abort 还是旧行为 | 服务端 `BidiAppend` 不受影响；只是客户端传输行为变化。 | 客户端传输行为 |
+| `sandbox_force_disable_win32` | 服务端没有桌面 sandbox；`server_config.rs` 的 CLI sandbox 开关不是同一层 | Windows 上可能仍走 sandbox 路径；服务端不受影响。 | 纯客户端 |
+
+结论：如果目标是“解锁服务端已经写好的能力”，优先补
+`agent_context_injection`，其次验证 `long_running_jobs`；`dedupe_mcp_servers`
+是为了避免服务端重复校验报错；两个限流 gate 仍然值得补，但它们是纯客户端
+限流；批处理 gate 是性能优化；`local_agent_request_size_compaction` 需要先
+决定客户端压缩和服务端压缩的归属，再决定 `true` 还是 `false`。
 
 ## 4. 保持关闭的 gate
 
@@ -321,27 +354,48 @@ Agent Host 或把流量切到官方后端，绕过当前本地服务实现的旧
   - 保留 `cursor_agent_host` / `nal_websocket_client` 为 `false`
   - 保留 `has_updates = true`
 
-建议的 P0 常量集合：
+建议的常量集合，按“解锁服务端能力 / 纯客户端”分组：
 
 ```rust
+// 解锁 cursor-byok 服务端已经实现的注入能力
+const AGENT_CONTEXT_INJECTION_GATE: &str = "agent_context_injection";
+
+// P1：后端有后台完成投影，但 BackgroundShellAction 仍未实现，先验证
+const LONG_RUNNING_JOBS_GATE: &str = "long_running_jobs";
+
+// 避免重复 MCP 路由触发服务端校验失败
+const DEDUPE_MCP_SERVERS_GATE: &str = "dedupe_mcp_servers";
+
+// 纯客户端限流
 const LOCAL_RATE_LIMIT_HANDLING_GATE: &str = "local_agent_rate_limit_handling_kill_switch";
 const LOCAL_GATEWAY_RATE_LIMITER_GATE: &str = "local_agent_gateway_rate_limiter_kill_switch";
-const LOCAL_REQUEST_SIZE_COMPACTION_GATE: &str = "local_agent_request_size_compaction";
-const AGENT_CONTEXT_INJECTION_GATE: &str = "agent_context_injection";
+
+// 纯客户端 IPC 优化
 const AGENT_SKILLS_BATCH_UPDATE_GATE: &str = "agent_skills_batch_update";
 const CURSOR_RULES_BATCH_UPDATE_GATE: &str = "cursor_rules_batch_update";
-const DEDUPE_MCP_SERVERS_GATE: &str = "dedupe_mcp_servers";
+
+// 客户端压缩归属待定：true 保持客户端压缩，false 交给服务端压缩
+const LOCAL_REQUEST_SIZE_COMPACTION_GATE: &str = "local_agent_request_size_compaction";
 ```
 
-P1 的 `long_running_jobs`、`bidi_append_fix` 和
-`sandbox_force_disable_win32` 建议先做运行时验证，再决定是否默认注入。
-`sandbox_force_disable_win32` 只在 Windows 分支生效，可以直接设为 `true`；
-其余两个需要观察后台任务和 BidiAppend 断线场景。
+P1 的 `long_running_jobs` 是第二个真正的后端/前端 mismatch，但服务端的
+`BackgroundShellAction` 仍未实现，建议先补 `LONG_RUNNING_JOBS_GATE` 做运行时
+验证，再决定是否默认注入。`bidi_append_fix` 是客户端传输行为；
+`sandbox_force_disable_win32` 只在 Windows 分支生效，可以直接设为 `true`。
+
+`local_agent_request_size_compaction` 不要和 `agent_context_injection` 一起
+当作“解锁后端”。它控制客户端 background summarization；如果希望客户端不再
+提前压缩、完全交给服务端 `run/compaction.rs`，应设为 `false` 并实测 16MB
+请求体上限。当前缺失值等价于 `true`。
 
 ## 7. 审计边界
 
 - 本文只审计“客户端会读取的 Statsig gate”和“本地 Agent 的 feature-config
   gate”。Cloud Agent、团队管理、计费、遥测相关 gate 没有逐条展开。
+- P0/P1 是“建议注入顺序”，不是“服务端已实现但前端未打开”的清单。
+  真正的后端/前端 mismatch 只有 `agent_context_injection` 和
+  `long_running_jobs`；`dedupe_mcp_servers` 是服务端重复校验；其余 P0/P1
+  是纯客户端限流、压缩、批处理或传输行为。详见 3.4。
 - `workbench.desktop.main.js` 和 `workbench.glass.main.js` 是压缩后的 bundle，
   调用点通过 `checkFeatureGate` / `checkFeatureGateIfEvaluated` 提取；少部分
   gate 通过常量间接传入，已通过常量定义反解。
