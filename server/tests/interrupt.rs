@@ -424,6 +424,167 @@ async fn runtime_cancel_action_aborts_active_exec_before_canceled_end_stream() {
 }
 
 #[tokio::test]
+async fn background_shell_action_keeps_the_shell_alive_across_cancel() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let provider = fake_provider::FakeProvider::default();
+    provider.push(tool_response(
+        "shell-call",
+        "Shell",
+        &serde_json::json!({
+            "command": "sleep 10",
+            "working_directory": "/tmp"
+        })
+        .to_string(),
+    ));
+    let assets = PromptAssets::load(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("prompt/cursor")
+            .as_path(),
+    )
+    .unwrap();
+    let registry = TransportRegistry::new(store, Arc::new(provider), PromptCompiler::new(assets));
+    let handle = registry
+        .get_or_create("background-shell-request")
+        .await
+        .unwrap();
+    let mut output = handle.subscribe();
+    handle
+        .command(TransportCommand::Append {
+            seqno: 0,
+            message: Box::new(client_run_for(
+                "background-shell-request",
+                "background-shell-conversation",
+            )),
+        })
+        .await
+        .unwrap();
+
+    let mut append_seqno = 1;
+    let exec_id = wait_for_exec(&handle, &mut output, &mut append_seqno, "Shell").await;
+    handle
+        .command(TransportCommand::Append {
+            seqno: append_seqno,
+            message: Box::new(runtime_background_shell_action("shell-call")),
+        })
+        .await
+        .unwrap();
+    append_seqno += 1;
+
+    let saw_abort =
+        cancel_and_collect_abort(&handle, &mut output, &mut append_seqno, exec_id).await;
+    assert!(!saw_abort, "backgrounded shell must not be aborted");
+}
+
+#[tokio::test]
+async fn background_subagent_action_keeps_the_task_alive_across_cancel() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let provider = fake_provider::FakeProvider::default();
+    provider.push(tool_response(
+        "task-call",
+        "Task",
+        &serde_json::json!({
+            "description": "Inspect protocol",
+            "prompt": "Inspect the protocol",
+            "subagent_type": "generalPurpose",
+            "run_in_background": false
+        })
+        .to_string(),
+    ));
+    let assets = PromptAssets::load(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("prompt/cursor")
+            .as_path(),
+    )
+    .unwrap();
+    let registry = TransportRegistry::new(store, Arc::new(provider), PromptCompiler::new(assets));
+    let handle = registry
+        .get_or_create("background-task-request")
+        .await
+        .unwrap();
+    let mut output = handle.subscribe();
+    handle
+        .command(TransportCommand::Append {
+            seqno: 0,
+            message: Box::new(client_run_for(
+                "background-task-request",
+                "background-task-conversation",
+            )),
+        })
+        .await
+        .unwrap();
+
+    let mut append_seqno = 1;
+    let exec_id = wait_for_exec(&handle, &mut output, &mut append_seqno, "Task").await;
+    handle
+        .command(TransportCommand::Append {
+            seqno: append_seqno,
+            message: Box::new(runtime_background_subagent_action("task-call")),
+        })
+        .await
+        .unwrap();
+    append_seqno += 1;
+
+    let saw_abort =
+        cancel_and_collect_abort(&handle, &mut output, &mut append_seqno, exec_id).await;
+    assert!(!saw_abort, "backgrounded subagent must not be aborted");
+}
+
+#[tokio::test]
+async fn background_action_for_an_unknown_tool_call_does_not_spare_the_running_shell() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let provider = fake_provider::FakeProvider::default();
+    provider.push(tool_response(
+        "shell-call",
+        "Shell",
+        &serde_json::json!({
+            "command": "sleep 10",
+            "working_directory": "/tmp"
+        })
+        .to_string(),
+    ));
+    let assets = PromptAssets::load(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("prompt/cursor")
+            .as_path(),
+    )
+    .unwrap();
+    let registry = TransportRegistry::new(store, Arc::new(provider), PromptCompiler::new(assets));
+    let handle = registry
+        .get_or_create("background-unknown-request")
+        .await
+        .unwrap();
+    let mut output = handle.subscribe();
+    handle
+        .command(TransportCommand::Append {
+            seqno: 0,
+            message: Box::new(client_run_for(
+                "background-unknown-request",
+                "background-unknown-conversation",
+            )),
+        })
+        .await
+        .unwrap();
+
+    let mut append_seqno = 1;
+    let exec_id = wait_for_exec(&handle, &mut output, &mut append_seqno, "Shell").await;
+    handle
+        .command(TransportCommand::Append {
+            seqno: append_seqno,
+            message: Box::new(runtime_background_shell_action("missing-call")),
+        })
+        .await
+        .unwrap();
+    append_seqno += 1;
+
+    let saw_abort =
+        cancel_and_collect_abort(&handle, &mut output, &mut append_seqno, exec_id).await;
+    assert!(
+        saw_abort,
+        "unknown background marker must not spare the shell"
+    );
+}
+
+#[tokio::test]
 async fn queued_user_message_after_turn_ended_starts_the_next_turn() {
     let (_directory, store) = fixtures::temp_store().await;
     let provider = fake_provider::FakeProvider::default();
@@ -1707,6 +1868,8 @@ async fn wait_for_exec(
             let matches = match exec.message.as_ref() {
                 Some(pb::exec_server_message::Message::ReadArgs(_)) => tool == "Read",
                 Some(pb::exec_server_message::Message::SubagentArgs(_)) => tool == "Task",
+                Some(pb::exec_server_message::Message::ShellArgs(_))
+                | Some(pb::exec_server_message::Message::ShellStreamArgs(_)) => tool == "Shell",
                 _ => false,
             };
             if matches {
@@ -1733,6 +1896,46 @@ async fn drain_successfully(
             return;
         }
         acknowledge_kv(handle, append_seqno, &frame).await;
+    }
+}
+
+async fn cancel_and_collect_abort(
+    handle: &cursor_server::cursor::TransportHandle,
+    output: &mut tokio::sync::mpsc::UnboundedReceiver<Bytes>,
+    append_seqno: &mut i64,
+    exec_id: u32,
+) -> bool {
+    handle
+        .command(TransportCommand::Append {
+            seqno: *append_seqno,
+            message: Box::new(runtime_cancel_action()),
+        })
+        .await
+        .unwrap();
+    *append_seqno += 1;
+    let mut saw_abort = false;
+    loop {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), output.recv())
+            .await
+            .unwrap()
+            .expect("RunSSE closed before canceled EndStream");
+        let (flags, payload) = connect::decode_frames(&frame).unwrap().pop().unwrap();
+        if flags & connect::END_STREAM_FLAG != 0 {
+            let json: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+            assert_eq!(json["error"]["code"], "canceled");
+            return saw_abort;
+        }
+        let server = pb::AgentServerMessage::decode(payload).unwrap();
+        if let Some(pb::agent_server_message::Message::ExecServerControlMessage(control)) =
+            server.message
+        {
+            let Some(pb::exec_server_control_message::Message::Abort(abort)) = control.message
+            else {
+                panic!("expected ExecServerAbort")
+            };
+            assert_eq!(abort.id, exec_id);
+            saw_abort = true;
+        }
     }
 }
 
@@ -1903,6 +2106,36 @@ fn runtime_cancel_action() -> pb::AgentClientMessage {
             pb::ConversationAction {
                 action: Some(pb::conversation_action::Action::CancelAction(
                     pb::CancelAction::default(),
+                )),
+                ..Default::default()
+            },
+        )),
+    }
+}
+
+fn runtime_background_shell_action(tool_call_id: &str) -> pb::AgentClientMessage {
+    pb::AgentClientMessage {
+        message: Some(pb::agent_client_message::Message::ConversationAction(
+            pb::ConversationAction {
+                action: Some(pb::conversation_action::Action::BackgroundShellAction(
+                    pb::BackgroundShellAction {
+                        tool_call_id: tool_call_id.into(),
+                    },
+                )),
+                ..Default::default()
+            },
+        )),
+    }
+}
+
+fn runtime_background_subagent_action(tool_call_id: &str) -> pb::AgentClientMessage {
+    pb::AgentClientMessage {
+        message: Some(pb::agent_client_message::Message::ConversationAction(
+            pb::ConversationAction {
+                action: Some(pb::conversation_action::Action::BackgroundSubagentAction(
+                    pb::BackgroundSubagentAction {
+                        tool_call_id: tool_call_id.into(),
+                    },
                 )),
                 ..Default::default()
             },

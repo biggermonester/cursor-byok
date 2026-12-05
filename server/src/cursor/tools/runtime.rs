@@ -28,6 +28,10 @@ pub struct CursorToolRuntime {
     interactions: Arc<Mutex<HashMap<u32, PendingInteraction>>>,
     completed: Arc<Mutex<HashMap<u32, String>>>,
     interrupted: Arc<Mutex<HashSet<u32>>>,
+    /// Tool call IDs explicitly moved to the background by
+    /// `BackgroundShellAction` / `BackgroundSubagentAction`. These must not be
+    /// aborted when the foreground run is interrupted or cancelled.
+    backgrounded: Arc<Mutex<HashSet<String>>>,
 }
 
 pub(crate) struct PendingExec {
@@ -232,6 +236,7 @@ impl CursorToolRuntime {
             interactions: Arc::new(Mutex::new(HashMap::new())),
             completed: Arc::new(Mutex::new(HashMap::new())),
             interrupted: self.interrupted.clone(),
+            backgrounded: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -382,6 +387,39 @@ impl CursorToolRuntime {
         self.interactions.lock().await.remove(&id);
     }
 
+    /// Marks a tool call as explicitly backgrounded by the client. Returns
+    /// `true` only when the call was not already marked.
+    pub(crate) async fn mark_backgrounded(&self, call_id: &str) -> bool {
+        if call_id.is_empty() {
+            return false;
+        }
+        self.backgrounded.lock().await.insert(call_id.into())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn is_backgrounded(&self, call_id: &str) -> bool {
+        !call_id.is_empty() && self.backgrounded.lock().await.contains(call_id)
+    }
+
+    /// Drains the runtime for a cancelled foreground run without aborting
+    /// tool calls that the client explicitly moved to the background.
+    pub(crate) async fn drain_running_except_backgrounded(&self) -> Vec<u32> {
+        let backgrounded = self.backgrounded.lock().await.clone();
+        let mut entries = self.execs.lock().await;
+        let mut abort_ids = Vec::new();
+        for (id, entry) in entries.drain() {
+            if !backgrounded.contains(&entry.call.call_id) {
+                abort_ids.push(id);
+            }
+        }
+        abort_ids.sort_unstable();
+        self.interactions.lock().await.clear();
+        self.completed.lock().await.clear();
+        self.interrupted.lock().await.clear();
+        self.backgrounded.lock().await.clear();
+        abort_ids
+    }
+
     pub async fn drain_running(&self) -> Vec<u32> {
         let mut entries = self.execs.lock().await;
         let mut ids = entries.drain().map(|(id, _)| id).collect::<Vec<_>>();
@@ -389,13 +427,19 @@ impl CursorToolRuntime {
         self.interactions.lock().await.clear();
         self.completed.lock().await.clear();
         self.interrupted.lock().await.clear();
+        self.backgrounded.lock().await.clear();
         ids
     }
 
     pub async fn interrupt_for_run_replacement(&self) -> Vec<u32> {
+        let backgrounded = self.backgrounded.lock().await.clone();
         let mut execs = self.execs.lock().await;
-        let mut abort_ids = execs.keys().copied().collect::<Vec<_>>();
-        let mut interrupted_ids = abort_ids.clone();
+        let mut abort_ids = execs
+            .iter()
+            .filter(|(_, entry)| !backgrounded.contains(&entry.call.call_id))
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>();
+        let mut interrupted_ids = execs.keys().copied().collect::<Vec<_>>();
         execs.clear();
         drop(execs);
 
@@ -406,18 +450,21 @@ impl CursorToolRuntime {
 
         self.completed.lock().await.clear();
         self.interrupted.lock().await.extend(interrupted_ids);
+        self.backgrounded.lock().await.clear();
         abort_ids.sort_unstable();
         abort_ids
     }
 
     pub async fn interrupt_for_message(&self) -> Vec<u32> {
+        let backgrounded = self.backgrounded.lock().await.clone();
         let (abort_ids, interrupted_ids) = {
             let mut entries = self.execs.lock().await;
             let mut abort_ids = Vec::new();
             let mut interrupted_ids = Vec::new();
             entries.retain(|id, entry| {
                 interrupted_ids.push(*id);
-                let keep_running = entry.call.name.eq_ignore_ascii_case("Task");
+                let keep_running = entry.call.name.eq_ignore_ascii_case("Task")
+                    || backgrounded.contains(&entry.call.call_id);
                 if !keep_running {
                     abort_ids.push(*id);
                 }
@@ -951,5 +998,162 @@ mod subagent_model_tests {
 
         assert_eq!(prepared.arguments["model"], "qwen-hash");
         assert_eq!(prepared.arguments["resume"], "self");
+    }
+}
+
+#[cfg(test)]
+mod background_tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    fn shell_call(call_id: &str) -> ToolCall {
+        ToolCall {
+            index: 0,
+            call_id: call_id.into(),
+            model_call_id: "model-call".into(),
+            name: "Shell".into(),
+            arguments_text: String::new(),
+            arguments: serde_json::json!({
+                "command": "sleep 10",
+                "working_directory": "/tmp"
+            }),
+            argument_error: None,
+        }
+    }
+
+    fn task_call(call_id: &str) -> ToolCall {
+        ToolCall {
+            index: 0,
+            call_id: call_id.into(),
+            model_call_id: "model-call".into(),
+            name: "Task".into(),
+            arguments_text: String::new(),
+            arguments: serde_json::json!({
+                "description": "work",
+                "prompt": "do work",
+                "subagent_type": "generalPurpose"
+            }),
+            argument_error: None,
+        }
+    }
+
+    fn context() -> ExecContext {
+        ExecContext {
+            conversation_id: "conversation".into(),
+            root_conversation_id: "conversation".into(),
+            default_subagent_model: "parent-model".into(),
+            subagent_overrides: Vec::new(),
+            subagent_models: Default::default(),
+            subagent_model_choices: Default::default(),
+            allow_subagents: true,
+            subagents_disabled: false,
+            terminals_folder: String::new(),
+            admin_command_denylist: Vec::new(),
+            mcp_routes: HashMap::new(),
+            agent_session_id: None,
+            goal: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn standard_backgrounded_shell_survives_a_message_interrupt() {
+        let runtime = CursorToolRuntime::default();
+        let shell = shell_call("shell-1");
+        let id = runtime.reserve_exec(&shell, &context()).await.unwrap();
+
+        assert!(runtime.mark_backgrounded("shell-1").await);
+        let aborted = runtime.interrupt_for_message().await;
+
+        assert!(aborted.is_empty(), "backgrounded shell must not be aborted");
+        assert_eq!(runtime.exec_call(id).await.unwrap().call_id, "shell-1");
+        assert!(runtime.is_interrupted(id).await);
+        assert!(runtime.is_backgrounded("shell-1").await);
+    }
+
+    #[tokio::test]
+    async fn standard_foreground_shell_is_aborted_on_a_message_interrupt() {
+        let runtime = CursorToolRuntime::default();
+        let shell = shell_call("shell-1");
+        let id = runtime.reserve_exec(&shell, &context()).await.unwrap();
+
+        let aborted = runtime.interrupt_for_message().await;
+
+        assert_eq!(aborted, vec![id]);
+        assert!(runtime.exec_call(id).await.is_none());
+        assert!(runtime.is_interrupted(id).await);
+    }
+
+    #[tokio::test]
+    async fn standard_backgrounded_shell_is_not_aborted_during_cancel_drain() {
+        let runtime = CursorToolRuntime::default();
+        let backgrounded = shell_call("shell-backgrounded");
+        let foreground = shell_call("shell-foreground");
+        let backgrounded_id = runtime
+            .reserve_exec(&backgrounded, &context())
+            .await
+            .unwrap();
+        let foreground_id = runtime.reserve_exec(&foreground, &context()).await.unwrap();
+
+        assert!(runtime.mark_backgrounded("shell-backgrounded").await);
+        let aborted = runtime.drain_running_except_backgrounded().await;
+
+        assert_eq!(aborted, vec![foreground_id]);
+        assert_ne!(backgrounded_id, foreground_id);
+        assert!(runtime.exec_call(backgrounded_id).await.is_none());
+        assert!(runtime.exec_call(foreground_id).await.is_none());
+        assert!(!runtime.is_backgrounded("shell-backgrounded").await);
+    }
+
+    #[tokio::test]
+    async fn standard_backgrounded_task_and_shell_survive_a_run_replacement() {
+        let runtime = CursorToolRuntime::default();
+        let shell = shell_call("shell-backgrounded");
+        let task = task_call("task-backgrounded");
+        let foreground = shell_call("shell-foreground");
+        let shell_id = runtime.reserve_exec(&shell, &context()).await.unwrap();
+        let task_id = runtime.reserve_exec(&task, &context()).await.unwrap();
+        let foreground_id = runtime.reserve_exec(&foreground, &context()).await.unwrap();
+
+        assert!(runtime.mark_backgrounded("shell-backgrounded").await);
+        assert!(runtime.mark_backgrounded("task-backgrounded").await);
+        let aborted = runtime.interrupt_for_run_replacement().await;
+
+        assert_eq!(aborted, vec![foreground_id]);
+        assert!(runtime.exec_call(shell_id).await.is_none());
+        assert!(runtime.exec_call(task_id).await.is_none());
+        assert!(runtime.is_interrupted(shell_id).await);
+        assert!(runtime.is_interrupted(task_id).await);
+    }
+
+    #[tokio::test]
+    async fn non_standard_background_marker_can_arrive_before_the_exec() {
+        let runtime = CursorToolRuntime::default();
+        assert!(runtime.mark_backgrounded("late-shell").await);
+
+        let shell = shell_call("late-shell");
+        let id = runtime.reserve_exec(&shell, &context()).await.unwrap();
+        let aborted = runtime.interrupt_for_message().await;
+
+        assert!(aborted.is_empty());
+        assert!(runtime.exec_call(id).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn non_standard_background_markers_are_idempotent_and_ignore_empty_ids() {
+        let runtime = CursorToolRuntime::default();
+
+        assert!(!runtime.mark_backgrounded("").await);
+        assert!(runtime.mark_backgrounded("unknown-call").await);
+        assert!(!runtime.mark_backgrounded("unknown-call").await);
+        assert!(runtime.is_backgrounded("unknown-call").await);
+        assert!(!runtime.is_backgrounded("").await);
+
+        let shell = shell_call("shell-1");
+        let id = runtime.reserve_exec(&shell, &context()).await.unwrap();
+        let aborted = runtime.drain_running_except_backgrounded().await;
+
+        assert_eq!(aborted, vec![id]);
+        assert!(!runtime.is_backgrounded("unknown-call").await);
     }
 }
