@@ -22,16 +22,25 @@
   `patch_statsig_bootstrap`，复用同一份注入函数
 - 官方 bootstrap 转发：`patch_upstream` 同样会调用 `patch_statsig_gates`
 
+> **实现状态（2026-12-05）**：3.4 中的 gate 已在
+> `feat/local-agent-gate-alignment` 分支落地（提交 `ee59b5b`）。
+> `local_agent_request_size_compaction` 按本文约定不从 bootstrap 注入，
+> 并从 live bootstrap / 持久化缓存 / 官方 upstream 中移除，保持
+> `undefined`，让客户端 background summarization 保持开启。
+> `feat/local-agent-gate-alignment` 是代码分支；`docs/local-agent-gates`
+> 只负责本文档。
+
 ## 结论
 
 1. 本地 bootstrap 中缺失的 gate 会被 Statsig 判为 `false`，不会回退到
    Cursor 的编译默认值。因此，本地 Agent 需要的能力必须显式出现在
    `feature_gates` 中。
-2. 当前只显式注入了 9 个 gate。两个本地限流 kill switch
+2. 基线分支 `feat/subagent-management` 目前只显式注入了 9 个 gate；
+   `feat/local-agent-gate-alignment` 已按 3.5 补齐。两个本地限流 kill switch
    `local_agent_rate_limit_handling_kill_switch` 和
-   `local_agent_gateway_rate_limiter_kill_switch` 仍然缺失，等于 `false`，
-   Cursor 自带的本地 gateway rate limiter 仍然会生效。它们属于功能缺口，
-   但不是“服务端已实现但前端未开”的问题。
+   `local_agent_gateway_rate_limiter_kill_switch` 在基线中是缺失状态，
+   等于 `false`，Cursor 自带的本地 gateway rate limiter 仍然会生效。
+   它们属于功能缺口，但不是“服务端已实现但前端未开”的问题。
 3. 一批 Cursor 编译默认为 `true`、且直接影响本地 Agent 的 gate 也缺失。
    其中只有 `agent_context_injection` 和 `long_running_jobs` 是“cursor-byok
    服务端已经实现了对应能力，但前端 gate 没开，导致服务端代码基本不可达”
@@ -159,8 +168,33 @@ P0/P1 是按“建议注入顺序”排的，不等于“服务端已经实现�
 结论：如果目标是“解锁服务端已经写好的能力”，优先补
 `agent_context_injection`，其次验证 `long_running_jobs`；`dedupe_mcp_servers`
 是为了避免服务端重复校验报错；两个限流 gate 仍然值得补，但它们是纯客户端
-限流；批处理 gate 是性能优化；`local_agent_request_size_compaction` 需要先
-决定客户端压缩和服务端压缩的归属，再决定 `true` 还是 `false`。
+限流；批处理 gate 是性能优化。`local_agent_request_size_compaction` 最终按
+3.5 处理为“不注入 / 从上游移除”，保持 `undefined`，让客户端压缩保持开启，
+与服务端自动压缩同时工作。
+
+### 3.5 落地记录
+
+实现分支：`feat/local-agent-gate-alignment`，提交 `ee59b5b`。
+
+| Gate | 实现值 | 说明 |
+| --- | --- | --- |
+| `agent_context_injection` | `true` | 解锁服务端已有的 `InjectContextAction` / `UserMessageAction` 注入与抢占路径。 |
+| `long_running_jobs` | `true` | 解锁后台 shell/subagent 的调度、恢复和完成派发。`BackgroundShellAction` 仍未实现，后续仍需补。 |
+| `dedupe_mcp_servers` | `true` | 避免重复 MCP server 触发服务端的 `duplicate MCP tool route` / 工具名冲突校验。 |
+| `local_agent_rate_limit_handling_kill_switch` | `true` | 关闭客户端 rate-limit handling。 |
+| `local_agent_gateway_rate_limiter_kill_switch` | `true` | 关闭客户端按 `baseUrl` 建立的 gateway rate limiter。 |
+| `local_agent_request_size_compaction` | 不注入 / 已移除 | 保持 `undefined`，使 `disableLocalRequestSizeCompaction` 为 `false`，客户端压缩保持开启，与服务端自动压缩同时工作。 |
+| `agent_skills_batch_update` | `true` | 启用 Skills 批量更新；单条更新仍保留为回退。 |
+| `cursor_rules_batch_update` | `true` | 启用 Cursor Rules 批量更新；单条更新仍保留为回退。 |
+| `bidi_append_fix` | `true` | 启用新的 BidiAppend fatal/abort 处理。 |
+| `sandbox_force_disable_win32` | `true` | 非 Windows 平台不会读取该分支；Windows 上关闭桌面 sandbox 路径。 |
+
+测试覆盖：
+
+- 标准数据：`none` / `djb2` / `sha256` 三种 Statsig hash 模式，已注入 gate 全部为 `true`，`cursor_agent_host` / `nal_websocket_client` 仍为 `false`，`local_agent_request_size_compaction` 不存在。
+- 非标准数据：缺失 `feature_gates`、已存在冲突 gate、`feature_gates` 为数组、Statsig config 为 `null`、压缩帧、损坏的持久化 JSON、损坏的 `feature_gates` 缓存；均不会让 model sync 失败，能保持或恢复安全状态。
+- 持久化缓存：`djb2` 缓存中的旧值会被覆盖，未知的 `custom_gate` 会保留，`local_agent_request_size_compaction` 会被移除。
+- 本地验证：`cargo test -p cursor-server` 全量通过（481 个单元测试 + 各集成测试套件）。
 
 ## 4. 保持关闭的 gate
 
@@ -341,7 +375,8 @@ Agent Host 或把流量切到官方后端，绕过当前本地服务实现的旧
 
 ## 6. 建议的代码落点
 
-如果要把本文的 P0/P1 结论落成代码，修改点只有一处：
+实现分支 `feat/local-agent-gate-alignment`（提交 `ee59b5b`）已按本文落地；
+修改点只有一处：
 
 - `server/src/cursor/services/analytics.rs`
   - 增加 gate 常量
@@ -354,7 +389,7 @@ Agent Host 或把流量切到官方后端，绕过当前本地服务实现的旧
   - 保留 `cursor_agent_host` / `nal_websocket_client` 为 `false`
   - 保留 `has_updates = true`
 
-建议的常量集合，按“解锁服务端能力 / 纯客户端”分组：
+落地常量集合，按“解锁服务端能力 / 纯客户端”分组：
 
 ```rust
 // 解锁 cursor-byok 服务端已经实现的注入能力
@@ -378,15 +413,16 @@ const CURSOR_RULES_BATCH_UPDATE_GATE: &str = "cursor_rules_batch_update";
 const LOCAL_REQUEST_SIZE_COMPACTION_GATE: &str = "local_agent_request_size_compaction";
 ```
 
-P1 的 `long_running_jobs` 是第二个真正的后端/前端 mismatch，但服务端的
-`BackgroundShellAction` 仍未实现，建议先补 `LONG_RUNNING_JOBS_GATE` 做运行时
-验证，再决定是否默认注入。`bidi_append_fix` 是客户端传输行为；
-`sandbox_force_disable_win32` 只在 Windows 分支生效，可以直接设为 `true`。
+P1 的 `long_running_jobs` 是第二个真正的后端/前端 mismatch，已在实现分支
+置为 `true`；但服务端的 `BackgroundShellAction` 仍未实现，后续仍需补。
+`bidi_append_fix` 是客户端传输行为；`sandbox_force_disable_win32` 只在
+Windows 分支生效，二者也已在实现分支置为 `true`。
 
 `local_agent_request_size_compaction` 不要和 `agent_context_injection` 一起
 当作“解锁后端”。它控制客户端 background summarization；如果希望客户端不再
 提前压缩、完全交给服务端 `run/compaction.rs`，应设为 `false` 并实测 16MB
-请求体上限。当前缺失值等价于 `true`。
+请求体上限。当前实现选择保持 `undefined`（不注入并从上游移除），因此客户端
+压缩保持开启，与服务端自动压缩同时工作。
 
 ## 7. 审计边界
 
