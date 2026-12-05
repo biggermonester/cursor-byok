@@ -40,6 +40,35 @@ const ENABLE_GOAL_TOOLS_GATE: &str = "enableGoalTools";
 /// Statsig treats gates missing from the local bootstrap as false, so the
 /// local agent host must opt into interrupting a running subagent explicitly.
 const SUBAGENT_SUPPORT_INTERRUPT_GATE: &str = "subagent_support_interrupt";
+/// Steering queued follow-ups into an active local run. The server already
+/// dispatches `UserMessageAction` / `InjectContextAction` into the live run.
+const AGENT_CONTEXT_INJECTION_GATE: &str = "agent_context_injection";
+/// Background shell/subagent scheduling, recovery, and completion dispatch.
+/// The server already projects `BackgroundTaskCompletionAction`;
+/// `BackgroundShellAction` remains unsupported until its semantics are clear.
+const LONG_RUNNING_JOBS_GATE: &str = "long_running_jobs";
+/// Client-side deduplication of hidden MCP servers. The server rejects
+/// duplicate MCP routes instead of merging them.
+const DEDUPE_MCP_SERVERS_GATE: &str = "dedupe_mcp_servers";
+/// Cursor's local rate-limit handling and gateway limiter are client-side
+/// layers. BYOK providers own their quotas, so disable both.
+const LOCAL_RATE_LIMIT_HANDLING_GATE: &str = "local_agent_rate_limit_handling_kill_switch";
+const LOCAL_GATEWAY_RATE_LIMITER_GATE: &str = "local_agent_gateway_rate_limiter_kill_switch";
+/// Batch Skills/Rules updates reduce workbench IPC; single updates remain the
+/// fallback when the gate is off.
+const AGENT_SKILLS_BATCH_UPDATE_GATE: &str = "agent_skills_batch_update";
+const CURSOR_RULES_BATCH_UPDATE_GATE: &str = "cursor_rules_batch_update";
+/// New BidiAppend fatal/abort behavior in the local transport.
+const BIDI_APPEND_FIX_GATE: &str = "bidi_append_fix";
+/// The workbench only consults this gate on Windows; setting it true elsewhere
+/// has no effect. It disables the desktop sandbox path.
+const SANDBOX_FORCE_DISABLE_WIN32_GATE: &str = "sandbox_force_disable_win32";
+/// Keep this gate undefined. `checkFeatureGateIfEvaluated` then returns
+/// `undefined`, so `disableLocalRequestSizeCompaction` stays false and the
+/// client keeps background summarization enabled alongside the server's
+/// automatic compaction. Remove any upstream/cache value so the client does
+/// not disable its compression.
+const LOCAL_REQUEST_SIZE_COMPACTION_GATE: &str = "local_agent_request_size_compaction";
 const LOCAL_RULE: &str = "local_enabled";
 const LEGACY_LOCAL_USER_ID: &str = "local_ultra";
 
@@ -207,6 +236,16 @@ pub(crate) fn patch_statsig_gates(config: &mut Value) -> Result<()> {
     let goal_continuation_key = statsig_key(config, AGENT_GOAL_CONTINUATION_GATE);
     let goal_tools_key = statsig_key(config, ENABLE_GOAL_TOOLS_GATE);
     let subagent_interrupt_key = statsig_key(config, SUBAGENT_SUPPORT_INTERRUPT_GATE);
+    let context_injection_key = statsig_key(config, AGENT_CONTEXT_INJECTION_GATE);
+    let long_running_jobs_key = statsig_key(config, LONG_RUNNING_JOBS_GATE);
+    let dedupe_mcp_key = statsig_key(config, DEDUPE_MCP_SERVERS_GATE);
+    let local_rate_limit_key = statsig_key(config, LOCAL_RATE_LIMIT_HANDLING_GATE);
+    let local_gateway_rate_limiter_key = statsig_key(config, LOCAL_GATEWAY_RATE_LIMITER_GATE);
+    let skills_batch_key = statsig_key(config, AGENT_SKILLS_BATCH_UPDATE_GATE);
+    let rules_batch_key = statsig_key(config, CURSOR_RULES_BATCH_UPDATE_GATE);
+    let bidi_append_fix_key = statsig_key(config, BIDI_APPEND_FIX_GATE);
+    let sandbox_force_disable_win32_key = statsig_key(config, SANDBOX_FORCE_DISABLE_WIN32_GATE);
+    let request_size_compaction_key = statsig_key(config, LOCAL_REQUEST_SIZE_COMPACTION_GATE);
     let now = chrono::Utc::now().timestamp_millis() as u64;
     let root = config
         .as_object_mut()
@@ -241,6 +280,38 @@ pub(crate) fn patch_statsig_gates(config: &mut Value) -> Result<()> {
         subagent_interrupt_key.clone(),
         gate(&subagent_interrupt_key, true),
     );
+    gates.insert(
+        context_injection_key.clone(),
+        gate(&context_injection_key, true),
+    );
+    gates.insert(
+        long_running_jobs_key.clone(),
+        gate(&long_running_jobs_key, true),
+    );
+    gates.insert(dedupe_mcp_key.clone(), gate(&dedupe_mcp_key, true));
+    gates.insert(
+        local_rate_limit_key.clone(),
+        gate(&local_rate_limit_key, true),
+    );
+    gates.insert(
+        local_gateway_rate_limiter_key.clone(),
+        gate(&local_gateway_rate_limiter_key, true),
+    );
+    gates.insert(skills_batch_key.clone(), gate(&skills_batch_key, true));
+    gates.insert(rules_batch_key.clone(), gate(&rules_batch_key, true));
+    gates.insert(
+        bidi_append_fix_key.clone(),
+        gate(&bidi_append_fix_key, true),
+    );
+    gates.insert(
+        sandbox_force_disable_win32_key.clone(),
+        gate(&sandbox_force_disable_win32_key, true),
+    );
+    // Keep the request-size compaction gate undefined: the client evaluates
+    // `checkFeatureGateIfEvaluated("local_agent_request_size_compaction") === false`
+    // and must keep background summarization on. Remove any value supplied by
+    // an upstream bootstrap or a persisted cache.
+    gates.remove(&request_size_compaction_key);
     tracing::info!(
         hash_used,
         retries_key = %retries_key,
@@ -252,7 +323,17 @@ pub(crate) fn patch_statsig_gates(config: &mut Value) -> Result<()> {
         goal_continuation_key = %goal_continuation_key,
         goal_tools_key = %goal_tools_key,
         subagent_interrupt_key = %subagent_interrupt_key,
-        "patched Cursor Statsig gates (agent host + websocket disabled, MCP meta + goals + subagent interrupt enabled)"
+        context_injection_key = %context_injection_key,
+        long_running_jobs_key = %long_running_jobs_key,
+        dedupe_mcp_key = %dedupe_mcp_key,
+        local_rate_limit_key = %local_rate_limit_key,
+        local_gateway_rate_limiter_key = %local_gateway_rate_limiter_key,
+        skills_batch_key = %skills_batch_key,
+        rules_batch_key = %rules_batch_key,
+        bidi_append_fix_key = %bidi_append_fix_key,
+        sandbox_force_disable_win32_key = %sandbox_force_disable_win32_key,
+        request_size_compaction_key = %request_size_compaction_key,
+        "patched Cursor Statsig gates (agent host + websocket disabled, local agent features enabled, request-size compaction undefined)"
     );
     Ok(())
 }
@@ -326,26 +407,125 @@ fn encode_unary(message: &impl Message, framed: bool) -> Bytes {
 mod tests {
     use super::*;
 
+    const ENABLED_GATES: &[&str] = &[
+        AGENT_RETRIES_GATE,
+        META_MCP_TOOL_GATE,
+        MCP_META_SLIM_GATE,
+        MCP_INPUT_SCHEMA_JSON_GATE,
+        AGENT_GOAL_CONTINUATION_GATE,
+        ENABLE_GOAL_TOOLS_GATE,
+        SUBAGENT_SUPPORT_INTERRUPT_GATE,
+        AGENT_CONTEXT_INJECTION_GATE,
+        LONG_RUNNING_JOBS_GATE,
+        DEDUPE_MCP_SERVERS_GATE,
+        LOCAL_RATE_LIMIT_HANDLING_GATE,
+        LOCAL_GATEWAY_RATE_LIMITER_GATE,
+        AGENT_SKILLS_BATCH_UPDATE_GATE,
+        CURSOR_RULES_BATCH_UPDATE_GATE,
+        BIDI_APPEND_FIX_GATE,
+        SANDBOX_FORCE_DISABLE_WIN32_GATE,
+    ];
+    const DISABLED_GATES: &[&str] = &[AGENT_HOST_GATE, AGENT_WEBSOCKET_GATE];
+
+    fn assert_patched_gate_set(config: &Value) {
+        let gates = config
+            .get("feature_gates")
+            .and_then(Value::as_object)
+            .expect("patched config must contain feature_gates");
+        for name in ENABLED_GATES {
+            let key = statsig_key(config, name);
+            let gate = gates
+                .get(&key)
+                .unwrap_or_else(|| panic!("{name} must be present"));
+            assert_eq!(
+                gate.get("value").and_then(Value::as_bool),
+                Some(true),
+                "{name} must be enabled"
+            );
+        }
+        for name in DISABLED_GATES {
+            let key = statsig_key(config, name);
+            let gate = gates
+                .get(&key)
+                .unwrap_or_else(|| panic!("{name} must be present"));
+            assert_eq!(
+                gate.get("value").and_then(Value::as_bool),
+                Some(false),
+                "{name} must be disabled"
+            );
+        }
+        let request_size_compaction = statsig_key(config, LOCAL_REQUEST_SIZE_COMPACTION_GATE);
+        assert!(
+            !gates.contains_key(&request_size_compaction),
+            "local_agent_request_size_compaction must stay undefined"
+        );
+        assert_eq!(
+            config.get("has_updates").and_then(Value::as_bool),
+            Some(true)
+        );
+    }
+
     #[test]
-    fn disables_the_agent_host_gate_and_enables_retries() {
-        let mut config = json!({ "feature_gates": {}, "hash_used": "none" });
+    fn patches_the_standard_local_agent_gate_set_for_every_hash_mode() {
+        for hash_mode in ["none", "djb2", "sha256"] {
+            let mut config = json!({ "feature_gates": {}, "hash_used": hash_mode });
+            patch_statsig_gates(&mut config).unwrap();
+            assert_patched_gate_set(&config);
+        }
+    }
+
+    #[test]
+    fn creates_feature_gates_and_removes_the_request_size_compaction_gate() {
+        let mut config = json!({ "hash_used": "none" });
         patch_statsig_gates(&mut config).unwrap();
-        assert_eq!(config["feature_gates"][AGENT_RETRIES_GATE]["value"], true);
-        assert_eq!(config["feature_gates"][AGENT_HOST_GATE]["value"], false);
+        assert_patched_gate_set(&config);
+    }
+
+    #[test]
+    fn overwrites_known_gates_and_preserves_unrelated_ones() {
+        let mut config = json!({
+            "hash_used": "none",
+            "feature_gates": {
+                "custom_gate": {
+                    "name": "custom_gate",
+                    "value": true,
+                    "rule_id": "custom_rule"
+                },
+                "local_agent_rate_limit_handling_kill_switch": {
+                    "name": "local_agent_rate_limit_handling_kill_switch",
+                    "value": false
+                },
+                "local_agent_request_size_compaction": {
+                    "name": "local_agent_request_size_compaction",
+                    "value": false
+                }
+            }
+        });
+        patch_statsig_gates(&mut config).unwrap();
+        assert_patched_gate_set(&config);
+        assert_eq!(config["feature_gates"]["custom_gate"]["value"], json!(true));
         assert_eq!(
-            config["feature_gates"][AGENT_WEBSOCKET_GATE]["value"],
-            false
-        );
-        assert_eq!(config["feature_gates"][META_MCP_TOOL_GATE]["value"], true);
-        assert_eq!(config["feature_gates"][MCP_META_SLIM_GATE]["value"], true);
-        assert_eq!(
-            config["feature_gates"][MCP_INPUT_SCHEMA_JSON_GATE]["value"],
-            true
+            config["feature_gates"]["custom_gate"]["rule_id"],
+            json!("custom_rule")
         );
         assert_eq!(
-            config["feature_gates"][SUBAGENT_SUPPORT_INTERRUPT_GATE]["value"],
-            true
+            config["feature_gates"][LOCAL_RATE_LIMIT_HANDLING_GATE]["value"],
+            json!(true)
         );
+    }
+
+    #[test]
+    fn removes_request_size_compaction_for_every_hash_mode() {
+        for hash_mode in ["none", "djb2", "sha256"] {
+            let mut config = json!({ "hash_used": hash_mode, "feature_gates": {} });
+            let key = statsig_key(&config, LOCAL_REQUEST_SIZE_COMPACTION_GATE);
+            config["feature_gates"]
+                .as_object_mut()
+                .unwrap()
+                .insert(key.clone(), json!({ "name": key, "value": false }));
+            patch_statsig_gates(&mut config).unwrap();
+            assert_patched_gate_set(&config);
+        }
     }
 
     #[test]
@@ -369,6 +549,12 @@ mod tests {
             },
             "feature_gates": {}
         });
+        let request_size_compaction = statsig_key(&config, LOCAL_REQUEST_SIZE_COMPACTION_GATE);
+        let mut config = config;
+        config["feature_gates"]
+            .as_object_mut()
+            .unwrap()
+            .insert(request_size_compaction, json!({ "value": true }));
         let message = BootstrapStatsigResponse {
             config: config.to_string(),
             generated_at_ms: 1,
@@ -388,15 +574,7 @@ mod tests {
 
         assert_eq!(config["user"]["userID"], "auth0|user_real");
         assert_eq!(config["user"]["customIDs"]["teamID"], "123");
-        let mcp_gate = statsig_key(&config, META_MCP_TOOL_GATE);
-        let agent_host_gate = statsig_key(&config, AGENT_HOST_GATE);
-        let subagent_interrupt_gate = statsig_key(&config, SUBAGENT_SUPPORT_INTERRUPT_GATE);
-        assert_eq!(config["feature_gates"][&mcp_gate]["value"], true);
-        assert_eq!(config["feature_gates"][&agent_host_gate]["value"], false);
-        assert_eq!(
-            config["feature_gates"][&subagent_interrupt_gate]["value"],
-            true
-        );
+        assert_patched_gate_set(&config);
         assert!(message.generated_at_ms > 1);
     }
 
@@ -408,12 +586,7 @@ mod tests {
             default["user"]["customIDs"]["localUserID"],
             local_app::LOCAL_CURSOR_SUBJECT
         );
-        assert_eq!(default["feature_gates"][META_MCP_TOOL_GATE]["value"], true);
-        assert_eq!(default["feature_gates"][MCP_META_SLIM_GATE]["value"], true);
-        assert_eq!(
-            default["feature_gates"][SUBAGENT_SUPPORT_INTERRUPT_GATE]["value"],
-            true
-        );
+        assert_patched_gate_set(&default);
 
         let official = local_statsig_bootstrap(Some("auth0|user_123")).unwrap();
         assert_eq!(official["user"]["userID"], "auth0|user_123");
@@ -497,20 +670,6 @@ mod tests {
         let message = BootstrapStatsigResponse::decode(body).unwrap();
         let config: Value = serde_json::from_str(&message.config).unwrap();
         assert_eq!(config["user"]["userID"], local_app::LOCAL_CURSOR_SUBJECT);
-        assert_eq!(config["feature_gates"][META_MCP_TOOL_GATE]["value"], true);
-        assert_eq!(config["feature_gates"][MCP_META_SLIM_GATE]["value"], true);
-        assert_eq!(
-            config["feature_gates"][MCP_INPUT_SCHEMA_JSON_GATE]["value"],
-            true
-        );
-        assert_eq!(config["feature_gates"][AGENT_HOST_GATE]["value"], false);
-        assert_eq!(
-            config["feature_gates"][AGENT_WEBSOCKET_GATE]["value"],
-            false
-        );
-        assert_eq!(
-            config["feature_gates"][SUBAGENT_SUPPORT_INTERRUPT_GATE]["value"],
-            true
-        );
+        assert_patched_gate_set(&config);
     }
 }
