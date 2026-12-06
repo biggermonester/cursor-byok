@@ -352,6 +352,9 @@ impl CursorToolRuntime {
                 .lock()
                 .await
                 .insert(id, pending.call.call_id.clone());
+            // Once the exec is consumed, its background marker must not spare a
+            // later exec that happens to reuse the same tool call id.
+            self.backgrounded.lock().await.remove(&pending.call.call_id);
         }
         pending
     }
@@ -380,7 +383,15 @@ impl CursorToolRuntime {
     }
 
     pub async fn discard_exec(&self, id: u32) {
-        self.execs.lock().await.remove(&id);
+        let call_id = self
+            .execs
+            .lock()
+            .await
+            .remove(&id)
+            .map(|entry| entry.call.call_id);
+        if let Some(call_id) = call_id {
+            self.backgrounded.lock().await.remove(&call_id);
+        }
     }
 
     pub async fn discard_interaction(&self, id: u32) {
@@ -1155,5 +1166,62 @@ mod background_tests {
 
         assert_eq!(aborted, vec![id]);
         assert!(!runtime.is_backgrounded("unknown-call").await);
+    }
+
+    #[tokio::test]
+    async fn background_marker_is_cleared_when_the_exec_completes() {
+        let runtime = CursorToolRuntime::default();
+        let shell = shell_call("shell-1");
+        let id = runtime.reserve_exec(&shell, &context()).await.unwrap();
+        assert!(runtime.mark_backgrounded("shell-1").await);
+
+        assert!(runtime.take_exec(id).await.is_some());
+        assert!(
+            !runtime.is_backgrounded("shell-1").await,
+            "a completed exec must not leave a reusable background marker"
+        );
+
+        // A later round can reuse the provider's call id; it must be treated as
+        // a normal foreground tool, not spared by the previous marker.
+        let next = shell_call("shell-1");
+        let next_id = runtime.reserve_exec(&next, &context()).await.unwrap();
+        let aborted = runtime.interrupt_for_message().await;
+
+        assert_eq!(aborted, vec![next_id]);
+        assert!(runtime.exec_call(next_id).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn background_marker_is_cleared_when_the_exec_is_discarded() {
+        let runtime = CursorToolRuntime::default();
+        let shell = shell_call("shell-1");
+        let id = runtime.reserve_exec(&shell, &context()).await.unwrap();
+        assert!(runtime.mark_backgrounded("shell-1").await);
+
+        runtime.discard_exec(id).await;
+        assert!(
+            !runtime.is_backgrounded("shell-1").await,
+            "a discarded exec must not leave a reusable background marker"
+        );
+
+        let next = shell_call("shell-1");
+        let next_id = runtime.reserve_exec(&next, &context()).await.unwrap();
+        let aborted = runtime.interrupt_for_message().await;
+
+        assert_eq!(aborted, vec![next_id]);
+    }
+
+    #[tokio::test]
+    async fn background_marker_survives_interrupt_until_the_exec_is_consumed() {
+        let runtime = CursorToolRuntime::default();
+        let shell = shell_call("shell-1");
+        let id = runtime.reserve_exec(&shell, &context()).await.unwrap();
+        assert!(runtime.mark_backgrounded("shell-1").await);
+
+        assert!(runtime.interrupt_for_message().await.is_empty());
+        assert!(runtime.is_backgrounded("shell-1").await);
+
+        assert!(runtime.take_exec(id).await.is_some());
+        assert!(!runtime.is_backgrounded("shell-1").await);
     }
 }
