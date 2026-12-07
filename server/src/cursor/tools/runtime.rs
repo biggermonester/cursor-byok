@@ -29,9 +29,12 @@ pub struct CursorToolRuntime {
     completed: Arc<Mutex<HashMap<u32, String>>>,
     interrupted: Arc<Mutex<HashSet<u32>>>,
     /// Tool call IDs explicitly moved to the background by
-    /// `BackgroundShellAction` / `BackgroundSubagentAction`. These must not be
-    /// aborted when the foreground run is interrupted or cancelled.
-    backgrounded: Arc<Mutex<HashSet<String>>>,
+    /// `BackgroundShellAction` / `BackgroundSubagentAction`, keyed by exec ID
+    /// so duplicate provider call IDs cannot clear each other's marker.
+    backgrounded: Arc<Mutex<HashSet<u32>>>,
+    /// Call IDs whose background action arrived before the exec was reserved.
+    /// The next `reserve_exec_stage` consumes the entry and marks that exec.
+    pending_backgrounded: Arc<Mutex<HashSet<String>>>,
 }
 
 pub(crate) struct PendingExec {
@@ -237,6 +240,7 @@ impl CursorToolRuntime {
             completed: Arc::new(Mutex::new(HashMap::new())),
             interrupted: self.interrupted.clone(),
             backgrounded: Arc::new(Mutex::new(HashSet::new())),
+            pending_backgrounded: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -293,7 +297,8 @@ impl CursorToolRuntime {
         started_at_ms: Option<u64>,
     ) -> Result<u32> {
         let id = self.next_id()?;
-        self.execs.lock().await.insert(
+        let mut entries = self.execs.lock().await;
+        entries.insert(
             id,
             PendingExec {
                 call: call.clone(),
@@ -304,6 +309,14 @@ impl CursorToolRuntime {
                 stage,
             },
         );
+        let mut backgrounded = self.backgrounded.lock().await;
+        let mut pending = self.pending_backgrounded.lock().await;
+        if pending.remove(&call.call_id) {
+            backgrounded.insert(id);
+        }
+        drop(pending);
+        drop(backgrounded);
+        drop(entries);
         Ok(id)
     }
 
@@ -348,6 +361,9 @@ impl CursorToolRuntime {
     pub(crate) async fn take_exec(&self, id: u32) -> Option<PendingExec> {
         let pending = self.execs.lock().await.remove(&id);
         if let Some(pending) = &pending {
+            // Only this exec's marker is cleared; another exec that reused the
+            // same tool call id keeps its own marker.
+            self.backgrounded.lock().await.remove(&id);
             self.completed
                 .lock()
                 .await
@@ -381,34 +397,64 @@ impl CursorToolRuntime {
 
     pub async fn discard_exec(&self, id: u32) {
         self.execs.lock().await.remove(&id);
+        self.backgrounded.lock().await.remove(&id);
     }
 
     pub async fn discard_interaction(&self, id: u32) {
         self.interactions.lock().await.remove(&id);
     }
 
-    /// Marks a tool call as explicitly backgrounded by the client. Returns
-    /// `true` only when the call was not already marked.
+    /// Marks a tool call as explicitly backgrounded by the client. Running
+    /// execs are marked by exec ID (oldest unmarked first); an action that
+    /// arrives before its exec is parked in `pending_backgrounded`.
     pub(crate) async fn mark_backgrounded(&self, call_id: &str) -> bool {
         if call_id.is_empty() {
             return false;
         }
-        self.backgrounded.lock().await.insert(call_id.into())
+        let entries = self.execs.lock().await;
+        let mut exec_ids = entries
+            .iter()
+            .filter(|(_, entry)| entry.call.call_id == call_id)
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>();
+        exec_ids.sort_unstable();
+        let had_running_exec = !exec_ids.is_empty();
+        let mut backgrounded = self.backgrounded.lock().await;
+        let mut pending = self.pending_backgrounded.lock().await;
+        if had_running_exec {
+            let Some(id) = exec_ids.into_iter().find(|id| !backgrounded.contains(id)) else {
+                return false;
+            };
+            backgrounded.insert(id);
+            pending.remove(call_id);
+            true
+        } else {
+            pending.insert(call_id.into())
+        }
     }
 
     #[cfg(test)]
     pub(crate) async fn is_backgrounded(&self, call_id: &str) -> bool {
-        !call_id.is_empty() && self.backgrounded.lock().await.contains(call_id)
+        if call_id.is_empty() {
+            return false;
+        }
+        let entries = self.execs.lock().await;
+        let backgrounded = self.backgrounded.lock().await;
+        let pending = self.pending_backgrounded.lock().await;
+        pending.contains(call_id)
+            || entries
+                .iter()
+                .any(|(id, entry)| entry.call.call_id == call_id && backgrounded.contains(id))
     }
 
     /// Drains the runtime for a cancelled foreground run without aborting
     /// tool calls that the client explicitly moved to the background.
     pub(crate) async fn drain_running_except_backgrounded(&self) -> Vec<u32> {
-        let backgrounded = self.backgrounded.lock().await.clone();
         let mut entries = self.execs.lock().await;
+        let backgrounded = self.backgrounded.lock().await.clone();
         let mut abort_ids = Vec::new();
-        for (id, entry) in entries.drain() {
-            if !backgrounded.contains(&entry.call.call_id) {
+        for (id, _entry) in entries.drain() {
+            if !backgrounded.contains(&id) {
                 abort_ids.push(id);
             }
         }
@@ -417,6 +463,7 @@ impl CursorToolRuntime {
         self.completed.lock().await.clear();
         self.interrupted.lock().await.clear();
         self.backgrounded.lock().await.clear();
+        self.pending_backgrounded.lock().await.clear();
         abort_ids
     }
 
@@ -428,15 +475,16 @@ impl CursorToolRuntime {
         self.completed.lock().await.clear();
         self.interrupted.lock().await.clear();
         self.backgrounded.lock().await.clear();
+        self.pending_backgrounded.lock().await.clear();
         ids
     }
 
     pub async fn interrupt_for_run_replacement(&self) -> Vec<u32> {
-        let backgrounded = self.backgrounded.lock().await.clone();
         let mut execs = self.execs.lock().await;
+        let backgrounded = self.backgrounded.lock().await.clone();
         let mut abort_ids = execs
             .iter()
-            .filter(|(_, entry)| !backgrounded.contains(&entry.call.call_id))
+            .filter(|(id, _)| !backgrounded.contains(id))
             .map(|(id, _)| *id)
             .collect::<Vec<_>>();
         let mut interrupted_ids = execs.keys().copied().collect::<Vec<_>>();
@@ -451,20 +499,21 @@ impl CursorToolRuntime {
         self.completed.lock().await.clear();
         self.interrupted.lock().await.extend(interrupted_ids);
         self.backgrounded.lock().await.clear();
+        self.pending_backgrounded.lock().await.clear();
         abort_ids.sort_unstable();
         abort_ids
     }
 
     pub async fn interrupt_for_message(&self) -> Vec<u32> {
-        let backgrounded = self.backgrounded.lock().await.clone();
         let (abort_ids, interrupted_ids) = {
             let mut entries = self.execs.lock().await;
+            let backgrounded = self.backgrounded.lock().await.clone();
             let mut abort_ids = Vec::new();
             let mut interrupted_ids = Vec::new();
             entries.retain(|id, entry| {
                 interrupted_ids.push(*id);
-                let keep_running = entry.call.name.eq_ignore_ascii_case("Task")
-                    || backgrounded.contains(&entry.call.call_id);
+                let keep_running =
+                    entry.call.name.eq_ignore_ascii_case("Task") || backgrounded.contains(id);
                 if !keep_running {
                     abort_ids.push(*id);
                 }
@@ -1155,5 +1204,132 @@ mod background_tests {
 
         assert_eq!(aborted, vec![id]);
         assert!(!runtime.is_backgrounded("unknown-call").await);
+    }
+
+    #[tokio::test]
+    async fn background_marker_is_cleared_when_the_exec_completes() {
+        let runtime = CursorToolRuntime::default();
+        let shell = shell_call("shell-1");
+        let id = runtime.reserve_exec(&shell, &context()).await.unwrap();
+        assert!(runtime.mark_backgrounded("shell-1").await);
+
+        assert!(runtime.take_exec(id).await.is_some());
+        assert!(
+            !runtime.is_backgrounded("shell-1").await,
+            "a completed exec must not leave a reusable background marker"
+        );
+
+        // A later round can reuse the provider's call id; it must be treated as
+        // a normal foreground tool, not spared by the previous marker.
+        let next = shell_call("shell-1");
+        let next_id = runtime.reserve_exec(&next, &context()).await.unwrap();
+        let aborted = runtime.interrupt_for_message().await;
+
+        assert_eq!(aborted, vec![next_id]);
+        assert!(runtime.exec_call(next_id).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn background_marker_is_cleared_when_the_exec_is_discarded() {
+        let runtime = CursorToolRuntime::default();
+        let shell = shell_call("shell-1");
+        let id = runtime.reserve_exec(&shell, &context()).await.unwrap();
+        assert!(runtime.mark_backgrounded("shell-1").await);
+
+        runtime.discard_exec(id).await;
+        assert!(
+            !runtime.is_backgrounded("shell-1").await,
+            "a discarded exec must not leave a reusable background marker"
+        );
+
+        let next = shell_call("shell-1");
+        let next_id = runtime.reserve_exec(&next, &context()).await.unwrap();
+        let aborted = runtime.interrupt_for_message().await;
+
+        assert_eq!(aborted, vec![next_id]);
+    }
+
+    #[tokio::test]
+    async fn background_marker_survives_interrupt_until_the_exec_is_consumed() {
+        let runtime = CursorToolRuntime::default();
+        let shell = shell_call("shell-1");
+        let id = runtime.reserve_exec(&shell, &context()).await.unwrap();
+        assert!(runtime.mark_backgrounded("shell-1").await);
+
+        assert!(runtime.interrupt_for_message().await.is_empty());
+        assert!(runtime.is_backgrounded("shell-1").await);
+
+        assert!(runtime.take_exec(id).await.is_some());
+        assert!(!runtime.is_backgrounded("shell-1").await);
+    }
+
+    #[tokio::test]
+    async fn duplicate_call_ids_are_marked_by_exec_id() {
+        let runtime = CursorToolRuntime::default();
+        let first = shell_call("shell-1");
+        let second = shell_call("shell-1");
+        let first_id = runtime.reserve_exec(&first, &context()).await.unwrap();
+        let second_id = runtime.reserve_exec(&second, &context()).await.unwrap();
+
+        assert!(runtime.mark_backgrounded("shell-1").await);
+        let aborted = runtime.interrupt_for_message().await;
+
+        assert_eq!(
+            aborted,
+            vec![second_id],
+            "only the marked exec should survive a duplicate call id"
+        );
+        assert!(runtime.exec_call(first_id).await.is_some());
+        assert!(runtime.exec_call(second_id).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn completing_the_foreground_duplicate_keeps_the_background_marker() {
+        let runtime = CursorToolRuntime::default();
+        let first = shell_call("shell-1");
+        let second = shell_call("shell-1");
+        let backgrounded_id = runtime.reserve_exec(&first, &context()).await.unwrap();
+        let foreground_id = runtime.reserve_exec(&second, &context()).await.unwrap();
+        assert!(runtime.mark_backgrounded("shell-1").await);
+
+        assert!(runtime.take_exec(foreground_id).await.is_some());
+        assert!(
+            runtime.is_backgrounded("shell-1").await,
+            "the foreground duplicate must not clear the background exec's marker"
+        );
+        assert!(runtime.interrupt_for_message().await.is_empty());
+        assert!(runtime.exec_call(backgrounded_id).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn completing_the_backgrounded_duplicate_clears_only_its_marker() {
+        let runtime = CursorToolRuntime::default();
+        let first = shell_call("shell-1");
+        let second = shell_call("shell-1");
+        let backgrounded_id = runtime.reserve_exec(&first, &context()).await.unwrap();
+        let foreground_id = runtime.reserve_exec(&second, &context()).await.unwrap();
+        assert!(runtime.mark_backgrounded("shell-1").await);
+
+        assert!(runtime.take_exec(backgrounded_id).await.is_some());
+        assert!(!runtime.is_backgrounded("shell-1").await);
+        assert_eq!(runtime.interrupt_for_message().await, vec![foreground_id]);
+    }
+
+    #[tokio::test]
+    async fn pending_marker_marks_only_the_first_duplicate_exec() {
+        let runtime = CursorToolRuntime::default();
+        assert!(runtime.mark_backgrounded("shell-1").await);
+
+        let first = shell_call("shell-1");
+        let second = shell_call("shell-1");
+        let first_id = runtime.reserve_exec(&first, &context()).await.unwrap();
+        let second_id = runtime.reserve_exec(&second, &context()).await.unwrap();
+
+        assert_eq!(
+            runtime.interrupt_for_message().await,
+            vec![second_id],
+            "an early marker applies to the first reserved exec only"
+        );
+        assert!(runtime.exec_call(first_id).await.is_some());
     }
 }

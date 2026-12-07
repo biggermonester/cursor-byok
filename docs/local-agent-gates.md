@@ -23,11 +23,12 @@
 - 官方 bootstrap 转发：`patch_upstream` 同样会调用 `patch_statsig_gates`
 
 > **实现状态（2026-12-07）**：3.4 中的 gate 已在
-> `feat/local-agent-runtime-alignment` 分支落地。
+> `feat/local-agent-runtime-alignment` 分支落地（gate 对齐、后台工具生命周期、
+> background marker 清理）。
 > `local_agent_request_size_compaction` 按本文约定不从 bootstrap 注入，
 > 并从 live bootstrap / 持久化缓存 / 官方 upstream 中移除，保持
 > `undefined`，让客户端 background summarization 保持开启。
-> 本文档与实现放在同一个分支；background marker 的完成/丢弃清理在后续 commit 补齐。
+> 本文档与实现放在同一个分支，避免文档引用的实现状态与实际代码分叉。
 
 ## 结论
 
@@ -196,7 +197,8 @@ P0/P1 是按“建议注入顺序”排的，不等于“服务端已经实现�
 - 持久化缓存：`djb2` 缓存中的旧值会被覆盖，未知的 `custom_gate` 会保留，`local_agent_request_size_compaction` 会被移除。
 - `long_running_jobs` 后端（标准）：message interrupt、cancel drain、run replacement 都不会 abort 已被 `BackgroundShellAction` / `BackgroundSubagentAction` 显式标记的 shell/subagent；前台 shell 仍会正常 abort。
 - `long_running_jobs` 后端（非标准）：未知 tool call id 不会误放行正在运行的 shell；后台 marker 可以先于 exec 到达；重复 marker 幂等；空 tool call id 不会标记，并向当前 Run 返回 protocol error。
-- 本地验证：`cargo test -p cursor-server` 全量通过。
+- `long_running_jobs` marker 生命周期：background marker 按 exec id 记录；action 先于 exec 到达时通过 pending call id 消费；exec 完成或丢弃时只清理自己的 marker；重复 tool call id 的多个 exec 互不清除，也不会互相放行。
+- 本地验证：`cargo test -p cursor-server` 全量通过（522 个单元测试 + 各集成测试套件，包括 `interrupt` 的 background action 集成测试）。
 
 ## 4. 保持关闭的 gate
 
@@ -377,7 +379,7 @@ Agent Host 或把流量切到官方后端，绕过当前本地服务实现的旧
 
 ## 6. 建议的代码落点
 
-实现分支 `feat/local-agent-runtime-alignment` 已按本文落地；本 commit 的代码落点：
+实现分支 `feat/local-agent-runtime-alignment` 已按本文落地；代码落点：
 
 - `server/src/cursor/services/analytics.rs`
   - 增加 gate 常量
@@ -389,14 +391,15 @@ Agent Host 或把流量切到官方后端，绕过当前本地服务实现的旧
   - 处理 `BackgroundShellAction` / `BackgroundSubagentAction`
   - `CancelAction` 改用 `drain_running_except_backgrounded`
 - `server/src/cursor/tools/runtime.rs`
-  - `CursorToolRuntime` 增加 `backgrounded` 标记
+  - `backgrounded` 按 exec id 记录；`pending_backgrounded` 只保存动作先于 exec 到达的 call id
   - `mark_backgrounded` / `drain_running_except_backgrounded`
-  - interrupt / run replacement 跳过已标记工具
+  - interrupt / run replacement 按 exec id 跳过已标记工具
+  - exec 完成或丢弃时只清理自己的 marker
 - `server/tests/interrupt.rs`
   - 后台 shell/subagent 跨 cancel 的集成测试
 - `server/src/cursor/services/analytics.rs`、`server/src/local_app/model_cache.rs`、
   `server/src/cursor/tools/runtime.rs` 的单元测试
-  - 标准/非标准 gate、缓存与后台 marker 生命周期断言
+  - 标准/非标准 gate、缓存与 marker 生命周期断言
 
 落地常量集合，按“解锁服务端能力 / 纯客户端”分组：
 
