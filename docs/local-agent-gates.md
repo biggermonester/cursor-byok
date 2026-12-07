@@ -193,12 +193,12 @@ P0/P1 是按“建议注入顺序”排的，不等于“服务端已经实现�
 测试覆盖：
 
 - 标准数据：`none` / `djb2` / `sha256` 三种 Statsig hash 模式，已注入 gate 全部为 `true`，`cursor_agent_host` / `nal_websocket_client` 仍为 `false`，`local_agent_request_size_compaction` 不存在。
-- 非标准数据：缺失 `feature_gates`、已存在冲突 gate、`feature_gates` 为数组、Statsig config 为 `null`、压缩帧、损坏的持久化 JSON、损坏的 `feature_gates` 缓存；均不会让 model sync 失败，能保持或恢复安全状态。
+- 非标准数据：缺失 `feature_gates`、已存在冲突 gate、`feature_gates` 为数组或 `null`、Statsig config 为 `null`、压缩帧、损坏的持久化 JSON、损坏的 `feature_gates` 缓存；均不会让 model sync 失败，能保持或恢复安全状态；失败路径不会修改输入 config 的 `has_updates`/`time`。
 - 持久化缓存：`djb2` 缓存中的旧值会被覆盖，未知的 `custom_gate` 会保留，`local_agent_request_size_compaction` 会被移除。
 - `long_running_jobs` 后端（标准）：message interrupt、cancel drain、run replacement 都不会 abort 已被 `BackgroundShellAction` / `BackgroundSubagentAction` 显式标记的 shell/subagent；前台 shell 仍会正常 abort。
 - `long_running_jobs` 后端（非标准）：未知 tool call id 不会误放行正在运行的 shell；后台 marker 可以先于 exec 到达；重复 marker 幂等；空 tool call id 不会标记，并向当前 Run 返回 protocol error。
 - `long_running_jobs` marker 生命周期：background marker 按 exec id 记录；action 先于 exec 到达时通过 pending call id 消费；exec 完成或丢弃时只清理自己的 marker；重复 tool call id 的多个 exec 互不清除，也不会互相放行。
-- 本地验证：`cargo test -p cursor-server` 全量通过（522 个单元测试 + 各集成测试套件，包括 `interrupt` 的 background action 集成测试）。
+- 本地验证：`cargo test -p cursor-server` 全量通过（523 个单元测试 + 各集成测试套件，包括 `interrupt` 的 background action 集成测试）。
 
 ## 4. 保持关闭的 gate
 

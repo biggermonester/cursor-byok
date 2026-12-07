@@ -250,6 +250,16 @@ pub(crate) fn patch_statsig_gates(config: &mut Value) -> Result<()> {
     let root = config
         .as_object_mut()
         .ok_or_else(|| Error::Protocol("Statsig bootstrap config must be an object".into()))?;
+    // Validate before writing has_updates/time so a malformed config is left
+    // untouched when this function returns an error.
+    if root
+        .get("feature_gates")
+        .is_some_and(|gates| !gates.is_object())
+    {
+        return Err(Error::Protocol(
+            "Statsig feature_gates must be an object".into(),
+        ));
+    }
     // A cached Statsig bootstrap with has_updates=false makes Cursor keep the
     // server-driven gate values, so force a refresh whenever we patch.
     root.insert("has_updates".into(), Value::Bool(true));
@@ -258,7 +268,7 @@ pub(crate) fn patch_statsig_gates(config: &mut Value) -> Result<()> {
         .entry("feature_gates")
         .or_insert_with(|| Value::Object(Map::new()))
         .as_object_mut()
-        .ok_or_else(|| Error::Protocol("Statsig feature_gates must be an object".into()))?;
+        .expect("feature_gates was validated as an object");
     gates.insert(retries_key.clone(), gate(&retries_key, true));
     gates.insert(agent_host_key.clone(), gate(&agent_host_key, false));
     gates.insert(
@@ -645,6 +655,33 @@ mod tests {
         assert!(patch_statsig_gates(&mut json!(null)).is_err());
         assert!(patch_statsig_gates(&mut json!({ "feature_gates": [] })).is_err());
         assert!(unary_payload(&Bytes::from_static(&[1, 0, 0, 0, 1, 0])).is_err());
+    }
+
+    #[test]
+    fn malformed_statsig_config_is_not_mutated() {
+        for config in [
+            json!({
+                "hash_used": "none",
+                "has_updates": false,
+                "time": 1,
+                "feature_gates": [],
+            }),
+            json!({
+                "hash_used": "none",
+                "has_updates": false,
+                "time": 1,
+                "feature_gates": null,
+            }),
+            json!(["not", "an", "object"]),
+        ] {
+            let before = config.clone();
+            let mut config = config;
+            assert!(patch_statsig_gates(&mut config).is_err());
+            assert_eq!(
+                config, before,
+                "a failed patch must not change the input config"
+            );
+        }
     }
 
     #[tokio::test]
