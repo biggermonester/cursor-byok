@@ -179,9 +179,9 @@ pub(crate) async fn sync_at_with_service(
 }
 
 /// Cursor loads `workbench.experiments.statsigBootstrap` before the local
-/// `BootstrapStatsig` response is applied, so the agent-host, WebSocket, and
-/// MCP meta gates must also be patched (or seeded when absent) in this
-/// persisted cache with a `user.userID` matching the active JWT subject.
+/// `BootstrapStatsig` response is applied, so the local agent gates must also
+/// be patched (or seeded when absent) in this persisted cache with a
+/// `user.userID` matching the active JWT subject.
 async fn patch_statsig_bootstrap(path: &Path) -> Result<()> {
     let options = SqliteConnectOptions::new()
         .filename(path)
@@ -220,7 +220,7 @@ async fn patch_statsig_bootstrap(path: &Path) -> Result<()> {
     tracing::info!(
         seeded,
         auth_subject = auth_subject.as_deref().unwrap_or(account::SUBJECT),
-        "patched Cursor Statsig cache (agent host + websocket disabled, MCP meta enabled)"
+        "patched Cursor Statsig cache (agent host + websocket disabled, local agent gates enabled)"
     );
     Ok(())
 }
@@ -534,6 +534,17 @@ mod tests {
         let goal_continuation_key = analytics::djb2("agent_goal_continuation");
         let goal_tools_key = analytics::djb2("enableGoalTools");
         let subagent_interrupt_key = analytics::djb2("subagent_support_interrupt");
+        let context_injection_key = analytics::djb2("agent_context_injection");
+        let long_running_jobs_key = analytics::djb2("long_running_jobs");
+        let dedupe_mcp_key = analytics::djb2("dedupe_mcp_servers");
+        let local_rate_limit_key = analytics::djb2("local_agent_rate_limit_handling_kill_switch");
+        let local_gateway_rate_limiter_key =
+            analytics::djb2("local_agent_gateway_rate_limiter_kill_switch");
+        let skills_batch_key = analytics::djb2("agent_skills_batch_update");
+        let rules_batch_key = analytics::djb2("cursor_rules_batch_update");
+        let bidi_append_fix_key = analytics::djb2("bidi_append_fix");
+        let sandbox_force_disable_win32_key = analytics::djb2("sandbox_force_disable_win32");
+        let request_size_compaction_key = analytics::djb2("local_agent_request_size_compaction");
         let statsig = json!({
             "hash_used": "djb2",
             "user": { "userID": "auth0|user_official" },
@@ -541,6 +552,17 @@ mod tests {
                 host_key.clone(): { "name": host_key, "value": true },
                 websocket_key.clone(): { "name": websocket_key, "value": true },
                 retries_key.clone(): { "name": retries_key, "value": false },
+                context_injection_key.clone(): { "name": context_injection_key, "value": false },
+                long_running_jobs_key.clone(): { "name": long_running_jobs_key, "value": false },
+                dedupe_mcp_key.clone(): { "name": dedupe_mcp_key, "value": false },
+                local_rate_limit_key.clone(): { "name": local_rate_limit_key, "value": false },
+                local_gateway_rate_limiter_key.clone(): { "name": local_gateway_rate_limiter_key, "value": false },
+                skills_batch_key.clone(): { "name": skills_batch_key, "value": false },
+                rules_batch_key.clone(): { "name": rules_batch_key, "value": false },
+                bidi_append_fix_key.clone(): { "name": bidi_append_fix_key, "value": false },
+                sandbox_force_disable_win32_key.clone(): { "name": sandbox_force_disable_win32_key, "value": false },
+                request_size_compaction_key.clone(): { "name": request_size_compaction_key, "value": false },
+                "custom_gate": { "name": "custom_gate", "value": true },
             },
             "has_updates": false,
         });
@@ -569,24 +591,41 @@ mod tests {
                 .unwrap();
         let statsig: Value = serde_json::from_str(&value).unwrap();
         assert_eq!(statsig["user"]["userID"], "auth0|user_official");
-        assert_eq!(statsig["feature_gates"][host_key]["value"], false);
-        assert_eq!(statsig["feature_gates"][websocket_key]["value"], false);
-        assert_eq!(statsig["feature_gates"][retries_key]["value"], true);
-        assert_eq!(statsig["feature_gates"][meta_mcp_key]["value"], true);
-        assert_eq!(statsig["feature_gates"][meta_slim_key]["value"], true);
+        let gates = statsig["feature_gates"].as_object().unwrap();
+        assert_eq!(gates.get(host_key.as_str()).unwrap()["value"], json!(false));
         assert_eq!(
-            statsig["feature_gates"][input_schema_json_key]["value"],
-            true
+            gates.get(websocket_key.as_str()).unwrap()["value"],
+            json!(false)
         );
-        assert_eq!(
-            statsig["feature_gates"][goal_continuation_key]["value"],
-            true
+        for key in [
+            &retries_key,
+            &meta_mcp_key,
+            &meta_slim_key,
+            &input_schema_json_key,
+            &goal_continuation_key,
+            &goal_tools_key,
+            &subagent_interrupt_key,
+            &context_injection_key,
+            &long_running_jobs_key,
+            &dedupe_mcp_key,
+            &local_rate_limit_key,
+            &local_gateway_rate_limiter_key,
+            &skills_batch_key,
+            &rules_batch_key,
+            &bidi_append_fix_key,
+            &sandbox_force_disable_win32_key,
+        ] {
+            assert_eq!(
+                gates.get(key.as_str()).unwrap()["value"],
+                json!(true),
+                "{key} must be enabled after the cache patch"
+            );
+        }
+        assert!(
+            !gates.contains_key(request_size_compaction_key.as_str()),
+            "local_agent_request_size_compaction must stay undefined"
         );
-        assert_eq!(statsig["feature_gates"][goal_tools_key]["value"], true);
-        assert_eq!(
-            statsig["feature_gates"][subagent_interrupt_key]["value"],
-            true
-        );
+        assert_eq!(gates.get("custom_gate").unwrap()["value"], json!(true));
         assert_eq!(statsig["has_updates"], true);
     }
 
@@ -654,6 +693,25 @@ mod tests {
             statsig["feature_gates"]["mcp_meta_tool_slim_descriptors"]["value"],
             true
         );
+        for gate in [
+            "agent_context_injection",
+            "long_running_jobs",
+            "dedupe_mcp_servers",
+            "local_agent_rate_limit_handling_kill_switch",
+            "local_agent_gateway_rate_limiter_kill_switch",
+            "agent_skills_batch_update",
+            "cursor_rules_batch_update",
+            "bidi_append_fix",
+            "sandbox_force_disable_win32",
+        ] {
+            assert_eq!(
+                statsig["feature_gates"][gate]["value"], true,
+                "{gate} must be enabled"
+            );
+        }
+        assert!(statsig["feature_gates"]
+            .get("local_agent_request_size_compaction")
+            .is_none());
 
         // Removing the row seeds a fresh local bootstrap on the next sync.
         sqlx::query("DELETE FROM ItemTable WHERE key = ?")
@@ -711,6 +769,52 @@ mod tests {
 
         let result = sync_at(&path, &[model()]).await.unwrap();
         assert_eq!(result.model_ids, vec!["local-model"]);
+    }
+
+    #[tokio::test]
+    async fn malformed_statsig_feature_gates_does_not_abort_model_sync() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.vscdb");
+        seed(
+            &path,
+            json!({
+                "availableDefaultModels2": [],
+                "aiSettings": {},
+            }),
+        )
+        .await;
+        let broken = json!({
+            "hash_used": "none",
+            "user": { "userID": "auth0|user_official" },
+            "feature_gates": [],
+        });
+        let options = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true);
+        let mut connection = SqliteConnection::connect_with(&options).await.unwrap();
+        sqlx::query("INSERT OR REPLACE INTO ItemTable(key, value) VALUES(?, ?)")
+            .bind(STATSIG_BOOTSTRAP_KEY)
+            .bind(broken.to_string())
+            .execute(&mut connection)
+            .await
+            .unwrap();
+        drop(connection);
+
+        let result = sync_at(&path, &[model()]).await.unwrap();
+        assert_eq!(result.model_ids, vec!["local-model"]);
+
+        let mut connection = SqliteConnection::connect(&format!("sqlite:{}", path.display()))
+            .await
+            .unwrap();
+        let value: String =
+            sqlx::query_scalar("SELECT CAST(value AS TEXT) FROM ItemTable WHERE key = ?")
+                .bind(STATSIG_BOOTSTRAP_KEY)
+                .fetch_one(&mut connection)
+                .await
+                .unwrap();
+        let statsig: Value = serde_json::from_str(&value).unwrap();
+        assert_eq!(statsig["feature_gates"], json!([]));
+        assert_eq!(statsig["user"]["userID"], "auth0|user_official");
     }
 
     #[tokio::test]
