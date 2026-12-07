@@ -27,8 +27,7 @@
 > `local_agent_request_size_compaction` 按本文约定不从 bootstrap 注入，
 > 并从 live bootstrap / 持久化缓存 / 官方 upstream 中移除，保持
 > `undefined`，让客户端 background summarization 保持开启。
-> 本文档与实现放在同一个分支；后台 shell/subagent 的
-> `BackgroundShellAction` / `BackgroundSubagentAction` 生命周期在后续 commit 补齐。
+> 本文档与实现放在同一个分支；background marker 的完成/丢弃清理在后续 commit 补齐。
 
 ## 结论
 
@@ -54,8 +53,8 @@
    生效，不应为了“补默认值”而打开。
 6. 不要把 P0/P1 全部理解成“后端已实现但前端没开”。P0/P1 是按“建议注入
    顺序”排的；真正需要先补 gate 才能解锁服务端代码的，是
-   `agent_context_injection` 和 `long_running_jobs`。`long_running_jobs`
-   还受 `BackgroundShellAction` 未实现的影响，所以放在 P1 验证。
+   `agent_context_injection` 和 `long_running_jobs`。后者的
+   `BackgroundShellAction` / `BackgroundSubagentAction` 也已在实现分支补齐。
 
 ### 建议注入集合（TL;DR）
 
@@ -133,7 +132,7 @@ Cursor 的 `ExperimentService` 有两套读取方式：
 
 | Gate | Cursor 默认 | 当前 | 建议 | 类型 | 影响的本地 Cursor 功能 | 证据与风险 |
 | --- | --- | --- | --- | --- | --- | --- |
-| `long_running_jobs` | `true` | 缺失 | 验证后 `true` | **后端对应（不完整）** | 后台 shell / 后台 subagent 的“进行中”状态、完成后唤醒父 Agent、刷新后恢复后台工作。没有它时后台任务会被当成已经结束。这是 P0/P1 中第二个真正的后端/前端 mismatch。 | `Klh` 要求 `long_running_jobs` 且 `composer.isNAL === true`；本地 composer 默认 `isNAL: true`。服务端 `server/src/cursor/compile/run.rs:540` 处理 `BackgroundTaskCompletionAction`，`server/src/cursor/compile/insert_messages.rs:30` 把完成投影成系统通知，`server/src/api/cursor/bidi.rs:67` 识别后台完成。但 `BackgroundShellAction` 在 `server/src/cursor/conversation/runtime.rs` 仍是 TODO，需先用后台 shell/subagent 实测。 |
+| `long_running_jobs` | `true` | 缺失 | 验证后 `true` | **后端对应（不完整）** | 客户端维护被移到后台的 shell/subagent 的“进行中”状态、完成后的父 Agent 唤醒，以及刷新后的后台工作恢复。没有它时后台任务会被当成已经结束。普通 `block_until_ms` 后台 shell 走 Shell 工具自己的客户端路径，不依赖这个 gate。 | `Klh` 要求 `long_running_jobs` 且 `composer.isNAL === true`；本地 composer 默认 `isNAL: true`。服务端 `server/src/cursor/compile/run.rs:540` 处理 `BackgroundTaskCompletionAction`，`server/src/cursor/compile/insert_messages.rs:30` 把完成投影成系统通知，`server/src/api/cursor/bidi.rs:67` 识别后台完成；`server/src/cursor/conversation/runtime.rs` 处理 `BackgroundShellAction` / `BackgroundSubagentAction`。 |
 | `bidi_append_fix` | `true` | 缺失 | 验证后 `true` | 客户端传输行为 | `BidiTransport` 对 `BidiAppend` 致命错误的处理。开启后 append 失败会走新的 fatal/abort 路径，而不是旧行为。服务端的 `BidiAppend` 支持始终存在，不受这个 gate 控制。 | `cursor-always-local` / `cursor-agent-host` 的 `ws = "bidi_append_fix"`。本地服务已经支持二进制和十六进制 `BidiAppend`，但开启前应验证长流和断线场景。 |
 | `sandbox_force_disable_win32` | `true` | 缺失 | `true` | 纯客户端 | 在 Windows 上强制关闭 Cursor 的 sandbox，并隐藏 sandbox 设置。若本机没有可用的 sandbox helper，开启它可以避免 Agent 走不可用的 sandbox 路径。服务端没有桌面 sandbox 实现。 | 工作台 `composer_sandbox_settings_visible` 与 `sandbox_force_disable_win32` 的组合判断只在 `Xo.Windows` 分支读取该 gate，因此可以全局设为 `true`，非 Windows 平台不受影响。`cursor-agent-exec` 找不到 sandbox helper 时会降级。 |
 
@@ -157,7 +156,7 @@ P0/P1 是按“建议注入顺序”排的，不等于“服务端已经实现�
 | Gate | 服务端对应实现 | 缺 gate 时的实际后果 | 结论 |
 | --- | --- | --- | --- |
 | `agent_context_injection` | `server/src/cursor/conversation/runtime.rs:473` 的 `InjectContextAction`；`output.rs:869` 的 `forward_injection`；`output.rs:930` 的 `pending_injections`；`break_messages.rs:22` 的 `RuntimeAction::Inject` | 客户端不把排队消息提升为 steer；通常退化为当前 turn 结束后再发新 turn。服务端的注入、排队、抢占状态机闲置，`InjectContextAction` 路径基本不可达。`runtime.rs:419` 的 `UserMessageAction` 是 gate 关闭时的主要退化路径（新 turn；活动 Run 可接收时也会投递）。 | **真正的后端/前端 mismatch** |
-| `long_running_jobs` | `server/src/cursor/compile/run.rs:540` 的 `BackgroundTaskCompletionAction`；`insert_messages.rs:30` 的后台完成投影；`api/cursor/bidi.rs:67` 的后台完成识别 | 客户端不调度、不恢复、不派发后台 shell/subagent 完成；工作台 `Dlh` 返回空 `Zpl()`，`jwh` 把状态标记为 `done`，`_maybeDispatchBackgroundCompletions` 提前返回。服务端后台完成投影闲置。`BackgroundShellAction` 仍未实现，所以即使开 gate 也可能暴露新的未实现路径。 | **真正的后端/前端 mismatch，但不完整** |
+| `long_running_jobs` | `server/src/cursor/compile/run.rs:540` 的 `BackgroundTaskCompletionAction`；`insert_messages.rs:30` 的后台完成投影；`api/cursor/bidi.rs:67` 的后台完成识别；`conversation/runtime.rs` 处理 `BackgroundShellAction` / `BackgroundSubagentAction`，`tools/runtime.rs` 的 `mark_backgrounded` / `drain_running_except_backgrounded` 把被显式移到后台的工具从 abort 集合移除 | 客户端不调度、不恢复、不派发后台 shell/subagent 完成；工作台 `Dlh` 返回空 `Zpl()`，`jwh` 把状态标记为 `done`，`_maybeDispatchBackgroundCompletions` 提前返回。服务端后台完成投影闲置。开启 gate 后，`BackgroundShellAction` / `BackgroundSubagentAction` 会标记被显式移到后台的工具，message interrupt / cancel / run replacement 不再 abort 它们。 | **服务端 action 处理已补齐；调度、状态和完成唤醒仍由客户端负责** |
 | `dedupe_mcp_servers` | 没有自动去重；`compile/context/mod.rs:438` 和 `:562` 对重复 MCP 路由/工具名直接报错 | 重复 MCP server 可能触发 `duplicate MCP tool route` 或 `duplicate MCP tool name after normalization`，服务端不会合并。 | 服务端校验，不是后端功能不可达 |
 | `local_agent_rate_limit_handling_kill_switch` / `local_agent_gateway_rate_limiter_kill_switch` | 没有直接对应实现；服务端 `run/model_cycle.rs:402` 只是把 429 当成可重试错误，`run/model_retry.rs` 做通用重试 | 客户端本地 limiter 仍然生效；服务端 429 重试不能替代客户端 limiter。客户端代码另有 `CURSOR_LOCAL_AGENT_GATEWAY_RATE_LIMIT=off` 的 env 绕过，只覆盖 gateway limiter。 | 纯客户端限流 |
 | `local_agent_request_size_compaction` | 服务端有独立的 `run/compaction.rs` + `run/engine.rs:208` 自动压缩；这个 gate 控制的是客户端按请求体字符数触发的 background summarization | 当前缺失时 `undefined === false` 为 `false`，客户端压缩**已经开启**。服务端压缩不受这个 gate 控制，两层可能同时工作。 | 不是后端不可达，是压缩归属问题 |
@@ -166,10 +165,11 @@ P0/P1 是按“建议注入顺序”排的，不等于“服务端已经实现�
 | `sandbox_force_disable_win32` | 服务端没有桌面 sandbox；`server_config.rs` 的 CLI sandbox 开关不是同一层 | Windows 上可能仍走 sandbox 路径；服务端不受影响。 | 纯客户端 |
 
 结论：如果目标是“解锁服务端已经写好的能力”，优先补
-`agent_context_injection`，其次验证 `long_running_jobs`；`dedupe_mcp_servers`
-是为了避免服务端重复校验报错；两个限流 gate 仍然值得补，但它们是纯客户端
-限流；批处理 gate 是性能优化。`local_agent_request_size_compaction` 最终按
-3.5 处理为“不注入 / 从上游移除”，保持 `undefined`，让客户端压缩保持开启，
+`agent_context_injection`；`long_running_jobs` 的服务端 action 处理也已在实现分支补齐，
+但调度、进行中状态和完成唤醒仍由客户端负责。
+`dedupe_mcp_servers` 是为了避免服务端重复校验报错；两个限流 gate 仍然值得补，
+但它们是纯客户端限流；批处理 gate 是性能优化。`local_agent_request_size_compaction`
+最终按 3.5 处理为“不注入 / 从上游移除”，保持 `undefined`，让客户端压缩保持开启，
 与服务端自动压缩同时工作。
 
 ### 3.5 落地记录
@@ -179,7 +179,7 @@ P0/P1 是按“建议注入顺序”排的，不等于“服务端已经实现�
 | Gate | 实现值 | 说明 |
 | --- | --- | --- |
 | `agent_context_injection` | `true` | 解锁服务端已有的 `InjectContextAction` / `UserMessageAction` 注入与抢占路径。 |
-| `long_running_jobs` | `true` | 解锁后台 shell/subagent 的调度、恢复和完成派发。`BackgroundShellAction` 仍未实现，后续仍需补。 |
+| `long_running_jobs` | `true` | 客户端启用长时间工具的后台生命周期（移到后台、进行中状态、完成唤醒）。服务端处理 `BackgroundShellAction` / `BackgroundSubagentAction`：标记被显式移到后台的工具，在 message interrupt / cancel / run replacement 时不 abort；完成由 `BackgroundTaskCompletionAction` 投影为系统通知。普通 `block_until_ms` 后台 shell 走 Shell 工具自己的路径，不依赖这两个 action。 |
 | `dedupe_mcp_servers` | `true` | 避免重复 MCP server 触发服务端的 `duplicate MCP tool route` / 工具名冲突校验。 |
 | `local_agent_rate_limit_handling_kill_switch` | `true` | 关闭客户端 rate-limit handling。 |
 | `local_agent_gateway_rate_limiter_kill_switch` | `true` | 关闭客户端按 `baseUrl` 建立的 gateway rate limiter。 |
@@ -194,6 +194,8 @@ P0/P1 是按“建议注入顺序”排的，不等于“服务端已经实现�
 - 标准数据：`none` / `djb2` / `sha256` 三种 Statsig hash 模式，已注入 gate 全部为 `true`，`cursor_agent_host` / `nal_websocket_client` 仍为 `false`，`local_agent_request_size_compaction` 不存在。
 - 非标准数据：缺失 `feature_gates`、已存在冲突 gate、`feature_gates` 为数组、Statsig config 为 `null`、压缩帧、损坏的持久化 JSON、损坏的 `feature_gates` 缓存；均不会让 model sync 失败，能保持或恢复安全状态。
 - 持久化缓存：`djb2` 缓存中的旧值会被覆盖，未知的 `custom_gate` 会保留，`local_agent_request_size_compaction` 会被移除。
+- `long_running_jobs` 后端（标准）：message interrupt、cancel drain、run replacement 都不会 abort 已被 `BackgroundShellAction` / `BackgroundSubagentAction` 显式标记的 shell/subagent；前台 shell 仍会正常 abort。
+- `long_running_jobs` 后端（非标准）：未知 tool call id 不会误放行正在运行的 shell；后台 marker 可以先于 exec 到达；重复 marker 幂等；空 tool call id 不会标记，并向当前 Run 返回 protocol error。
 - 本地验证：`cargo test -p cursor-server` 全量通过。
 
 ## 4. 保持关闭的 gate
@@ -375,19 +377,26 @@ Agent Host 或把流量切到官方后端，绕过当前本地服务实现的旧
 
 ## 6. 建议的代码落点
 
-实现分支 `feat/local-agent-runtime-alignment` 已按本文落地；
-本 commit 的修改点是 gate 注入，后台工具生命周期在后续 commit 补齐：
+实现分支 `feat/local-agent-runtime-alignment` 已按本文落地；本 commit 的代码落点：
 
 - `server/src/cursor/services/analytics.rs`
   - 增加 gate 常量
-  - 在 `patch_statsig_gates` 中 `gates.insert(...)`
+  - 在 `patch_statsig_gates` 中注入/移除 gate
 - `server/src/local_app/model_cache.rs`
   - 不需要新的注入逻辑；它复用 `patch_statsig_gates`
-  - 需要更新 `disables_agent_host_in_persisted_statsig_cache` 等测试断言
-- `server/src/cursor/services/analytics.rs` 的单元测试
-  - 增加新 gate 的 `true` 断言
-  - 保留 `cursor_agent_host` / `nal_websocket_client` 为 `false`
-  - 保留 `has_updates = true`
+  - 更新 `disables_agent_host_in_persisted_statsig_cache` 等测试断言
+- `server/src/cursor/conversation/runtime.rs`
+  - 处理 `BackgroundShellAction` / `BackgroundSubagentAction`
+  - `CancelAction` 改用 `drain_running_except_backgrounded`
+- `server/src/cursor/tools/runtime.rs`
+  - `CursorToolRuntime` 增加 `backgrounded` 标记
+  - `mark_backgrounded` / `drain_running_except_backgrounded`
+  - interrupt / run replacement 跳过已标记工具
+- `server/tests/interrupt.rs`
+  - 后台 shell/subagent 跨 cancel 的集成测试
+- `server/src/cursor/services/analytics.rs`、`server/src/local_app/model_cache.rs`、
+  `server/src/cursor/tools/runtime.rs` 的单元测试
+  - 标准/非标准 gate、缓存与后台 marker 生命周期断言
 
 落地常量集合，按“解锁服务端能力 / 纯客户端”分组：
 
@@ -395,7 +404,7 @@ Agent Host 或把流量切到官方后端，绕过当前本地服务实现的旧
 // 解锁 cursor-byok 服务端已经实现的注入能力
 const AGENT_CONTEXT_INJECTION_GATE: &str = "agent_context_injection";
 
-// P1：后端有后台完成投影，但 BackgroundShellAction 仍未实现，先验证
+// 后端已实现 BackgroundTaskCompletion 投影，并处理 BackgroundShell/Subagent actions
 const LONG_RUNNING_JOBS_GATE: &str = "long_running_jobs";
 
 // 避免重复 MCP 路由触发服务端校验失败
@@ -409,12 +418,14 @@ const LOCAL_GATEWAY_RATE_LIMITER_GATE: &str = "local_agent_gateway_rate_limiter_
 const AGENT_SKILLS_BATCH_UPDATE_GATE: &str = "agent_skills_batch_update";
 const CURSOR_RULES_BATCH_UPDATE_GATE: &str = "cursor_rules_batch_update";
 
-// 客户端压缩归属待定：true 保持客户端压缩，false 交给服务端压缩
+// 保持 undefined：客户端压缩保持开启，服务端也自动压缩
 const LOCAL_REQUEST_SIZE_COMPACTION_GATE: &str = "local_agent_request_size_compaction";
 ```
 
-P1 的 `long_running_jobs` 是第二个真正的后端/前端 mismatch，已在实现分支
-置为 `true`；但服务端的 `BackgroundShellAction` 仍未实现，后续仍需补。
+P1 的 `long_running_jobs` 已在实现分支置为 `true`。客户端负责把前台工具移到后台、
+维护进行中状态并在完成时唤醒父 Agent；服务端只补 `BackgroundShellAction` /
+`BackgroundSubagentAction` 的标记与 abort 豁免，以及 `BackgroundTaskCompletionAction`
+的系统通知投影。普通 `block_until_ms` 后台 shell 不经过这两个 action。
 `bidi_append_fix` 是客户端传输行为；`sandbox_force_disable_win32` 只在
 Windows 分支生效，二者也已在实现分支置为 `true`。
 

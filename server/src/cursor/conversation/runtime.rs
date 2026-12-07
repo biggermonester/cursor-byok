@@ -404,8 +404,7 @@ impl ConversationRuntime {
                                     //
                                     // The remaining unimplemented Action variants are
                                     // ShellCommandAction, StartPlanAction,
-                                    // AsyncAskQuestionCompletionAction, BackgroundShellAction,
-                                    // BackgroundSubagentAction,
+                                    // AsyncAskQuestionCompletionAction and
                                     // SubscriptionNotificationAction.
                                     // Variants whose wire behavior is not captured yet need evidence
                                     // before assigning semantics. Every unsupported runtime Action must
@@ -462,11 +461,68 @@ impl ConversationRuntime {
                                                 if let Some(run) = generation.run.lock().clone() {
                                                     run.cancel();
                                                 }
-                                                for id in
-                                                    generation.tool_runtime.drain_running().await
+                                                for id in generation
+                                                    .tool_runtime
+                                                    .drain_running_except_backgrounded()
+                                                    .await
                                                 {
                                                     let _ = handle.emit(&codec::abort(id));
                                                 }
+                                            }
+                                        }
+                                        // Side-channel actions sent before an interrupt:
+                                        // the workbench has moved these foreground tools to
+                                        // the background. Keep them out of the abort set so
+                                        // their later BackgroundTaskCompletionAction can wake
+                                        // the parent.
+                                        Some(
+                                            pb::conversation_action::Action::BackgroundShellAction(
+                                                action,
+                                            ),
+                                        ) => {
+                                            if action.tool_call_id.is_empty() {
+                                                if let Some(generation) = current.as_ref() {
+                                                    generation.results.send_error(crate::Error::Protocol(
+                                                        "BackgroundShellAction has no tool_call_id"
+                                                            .into(),
+                                                    ));
+                                                }
+                                                continue;
+                                            }
+                                            if let Some(generation) = current.as_ref() {
+                                                generation
+                                                    .tool_runtime
+                                                    .mark_backgrounded(&action.tool_call_id)
+                                                    .await;
+                                                tracing::info!(
+                                                    tool_call_id = %action.tool_call_id,
+                                                    "backgrounded shell tool call"
+                                                );
+                                            }
+                                        }
+                                        Some(
+                                            pb::conversation_action::Action::BackgroundSubagentAction(
+                                                action,
+                                            ),
+                                        ) => {
+                                            if action.tool_call_id.is_empty() {
+                                                if let Some(generation) = current.as_ref() {
+                                                    generation.results.send_error(crate::Error::Protocol(
+                                                        "BackgroundSubagentAction has no tool_call_id"
+                                                            .into(),
+                                                    ));
+                                                }
+                                                continue;
+                                            }
+                                            if let Some(generation) = current.as_ref() {
+                                                generation
+                                                    .tool_runtime
+                                                    .mark_backgrounded(&action.tool_call_id)
+                                                    .await;
+                                                tracing::info!(
+                                                    tool_call_id = %action.tool_call_id,
+                                                    "backgrounded subagent tool call"
+                                                );
                                             }
                                         }
                                         Some(
